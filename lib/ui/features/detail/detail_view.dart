@@ -6,6 +6,7 @@ import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/favorite_repository.dart';
 import '../../../data/repositories/history_repository.dart';
 import '../../../data/repositories/offline_cache_repository.dart';
+import '../../../data/services/play_url_kind.dart';
 import '../../../domain/models/offline_cache_item.dart';
 import '../../../domain/models/playable.dart';
 import '../../core/widgets/cache_status_button.dart';
@@ -77,6 +78,21 @@ class _DetailViewState extends State<DetailView> {
     try {
       final playable = await _viewModel.play(episode);
       if (!mounted) return;
+      if (shouldExplainWebpagePlayUrl(
+        url: playable.url,
+        isLocal: playable.isLocal,
+        isHuangguo: isHuangguoSource(
+          sourceKey: playable.sourceKey.isNotEmpty
+              ? playable.sourceKey
+              : _viewModel.sourceKey,
+          sourceName: playable.sourceName,
+        ),
+      )) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text(kWebpagePlayLineMessage)),
+        );
+        return;
+      }
       await context.push(
         '/player',
         extra: PlayerSession(

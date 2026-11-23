@@ -9,6 +9,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/history_repository.dart';
 import '../../../data/repositories/offline_cache_repository.dart';
+import '../../../data/services/play_url_kind.dart';
 import '../../../domain/models/offline_cache_item.dart';
 import '../../../domain/models/playable.dart';
 import '../../core/widgets/cache_status_button.dart';
@@ -261,9 +262,16 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
     if (!mounted || slot.generation != gen) return;
 
     slot.index = index;
+    Playable? playable;
     try {
-      final playable = await _resolvePlayable(episode);
+      playable = await _resolvePlayable(episode);
       if (!mounted || slot.generation != gen) return;
+      if (_isObviousWebpagePlayable(playable)) {
+        if (index == _currentIndex) {
+          setState(() => _error = kWebpagePlayLineMessage);
+        }
+        return;
+      }
       final controller = await _createController(playable);
       if (!mounted || slot.generation != gen) {
         await controller.dispose();
@@ -318,11 +326,39 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
     } catch (e) {
       debugPrint('player load failed: $e');
       if (!mounted || slot.generation != gen || index != _currentIndex) return;
-      final message = e is StateError && e.message == 'local-missing'
-          ? '本地文件已丢失，请重新缓存或从已下载中删除'
-          : '播放失败，请稍后重试';
-      setState(() => _error = message);
+      setState(() => _error = _playbackFailureMessage(playable, episode, e));
     }
+  }
+
+  bool _isHuangguo(Playable playable) {
+    return isHuangguoSource(
+      sourceKey: playable.sourceKey,
+      sourceName: playable.sourceName,
+    );
+  }
+
+  bool _isObviousWebpagePlayable(Playable playable) {
+    return shouldExplainWebpagePlayUrl(
+      url: playable.url,
+      isLocal: playable.isLocal,
+      isHuangguo: _isHuangguo(playable),
+      lineName: playable.lineName,
+    );
+  }
+
+  String _playbackFailureMessage(
+    Playable? playable,
+    Episode episode,
+    Object? error,
+  ) {
+    final current = playable ?? _playable;
+    return playbackFailureMessage(
+      url: playable?.url ?? episode.url ?? current.url,
+      isLocal: playable?.isLocal ?? current.isLocal,
+      isHuangguo: _isHuangguo(current),
+      lineName: playable?.lineName ?? current.lineName,
+      error: error,
+    );
   }
 
   void _prefetchNeighborPlayables() {
@@ -464,7 +500,11 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
     if (controller == null || !mounted) return;
     final value = controller.value;
     if (value.hasError && _error == null) {
-      setState(() => _error = '播放失败，请稍后重试');
+      setState(() {
+        _error = value.isInitialized
+            ? '播放失败，请稍后重试'
+            : _playbackFailureMessage(_playable, _episodes[_currentIndex], null);
+      });
       return;
     }
     if (_speed != value.playbackSpeed) {
