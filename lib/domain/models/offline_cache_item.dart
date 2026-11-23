@@ -3,6 +3,7 @@ import 'playable.dart';
 enum OfflineCacheStatus {
   queued,
   downloading,
+  paused,
   completed,
   failed,
 }
@@ -53,9 +54,12 @@ class OfflineCacheItem {
 
   bool get isCompleted => status == OfflineCacheStatus.completed;
 
+  /// 正在排队或下载中，会消耗流量。
   bool get isActive =>
       status == OfflineCacheStatus.queued ||
       status == OfflineCacheStatus.downloading;
+
+  bool get isPaused => status == OfflineCacheStatus.paused;
 
   bool get isFailed => status == OfflineCacheStatus.failed;
 

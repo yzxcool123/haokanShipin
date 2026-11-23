@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../../domain/models/media_source.dart';
 import '../../domain/models/offline_cache_item.dart';
 import '../../domain/models/playable.dart';
+import '../services/download_keep_alive.dart';
 import '../services/huangguo_cover_codec.dart';
 import '../services/json_http.dart';
 import '../services/offline_media_downloader.dart';
@@ -23,10 +24,13 @@ class OfflineCacheRepository extends ChangeNotifier {
     required SourceRepository sourceRepository,
     required CatalogRepository catalogRepository,
     OfflineMediaDownloader? downloader,
+    DownloadKeepAlive? keepAlive,
   })  : _prefs = prefs,
         _sourceRepository = sourceRepository,
         _catalogRepository = catalogRepository,
-        _downloader = downloader ?? OfflineMediaDownloader() {
+        _downloader = downloader ?? OfflineMediaDownloader(),
+        _keepAlive = keepAlive ?? DownloadKeepAlive() {
+    _keepAlive.attach();
     _load();
     _ready = _initRoot();
   }
@@ -35,6 +39,7 @@ class OfflineCacheRepository extends ChangeNotifier {
   final SourceRepository _sourceRepository;
   final CatalogRepository _catalogRepository;
   final OfflineMediaDownloader _downloader;
+  final DownloadKeepAlive _keepAlive;
   final JsonHttp _coverHttp = JsonHttp();
 
   static const _prefsKey = 'offline_cache_v1';
@@ -45,8 +50,11 @@ class OfflineCacheRepository extends ChangeNotifier {
   final List<String> _queue = [];
   final Map<String, CancelToken> _tokens = {};
   final Map<String, _TransferRate> _rates = {};
+  final Set<String> _running = {};
   bool _pumping = false;
+  static const _taskConcurrency = 3;
   DateTime? _lastProgressNotify;
+  DateTime? _lastProgressPersist;
 
   List<OfflineCacheItem> get items => _items;
 
@@ -55,6 +63,8 @@ class OfflineCacheRepository extends ChangeNotifier {
     next.sort((a, b) {
       final active = (b.isActive ? 1 : 0) - (a.isActive ? 1 : 0);
       if (active != 0) return active;
+      final paused = (b.isPaused ? 1 : 0) - (a.isPaused ? 1 : 0);
+      if (paused != 0) return paused;
       final failed = (b.isFailed ? 1 : 0) - (a.isFailed ? 1 : 0);
       if (failed != 0) return failed;
       final aTime = a.completedAtMs > 0 ? a.completedAtMs : a.createdAtMs;
@@ -68,6 +78,8 @@ class OfflineCacheRepository extends ChangeNotifier {
       _items.where((item) => item.isCompleted).length;
 
   int get activeCount => _items.where((item) => item.isActive).length;
+
+  int get pausedCount => _items.where((item) => item.isPaused).length;
 
   int get totalBytes =>
       _items.fold<int>(0, (sum, item) => sum + item.bytes);
@@ -188,7 +200,8 @@ class OfflineCacheRepository extends ChangeNotifier {
       );
       if (existing != null &&
           (existing.isCompleted && localFileExists(existing) ||
-              existing.isActive)) {
+              existing.isActive ||
+              existing.isPaused)) {
         continue;
       }
       await _enqueue(
@@ -222,6 +235,62 @@ class OfflineCacheRepository extends ChangeNotifier {
     );
   }
 
+  Future<void> pause(String id) async {
+    final item = findById(id);
+    if (item == null || !item.isActive) return;
+    _pausing.add(id);
+    _queue.remove(id);
+    _rates.remove(id);
+    Directory? dir;
+    if (_root != null) {
+      dir = Directory('${_root!.path}/${_folderName(id)}');
+    }
+    var bytes = item.bytes;
+    if (dir != null) {
+      try {
+        await _ready;
+        final measured = await _downloader.existingBytes(dir);
+        if (measured > 0) bytes = measured;
+      } catch (_) {}
+    }
+    final total = item.totalBytes;
+    final progress = total > 0 && bytes > 0
+        ? (bytes / total).clamp(0.0, 0.99).toDouble()
+        : item.progress;
+    _upsert(
+      item.copyWith(
+        status: OfflineCacheStatus.paused,
+        bytes: bytes,
+        progress: progress,
+        speedBytesPerSec: 0,
+        clearError: true,
+      ),
+      persist: true,
+    );
+    _syncKeepAlive(force: true);
+    final token = _tokens[id];
+    if (token != null && !token.isCancelled) {
+      token.cancel('已暂停缓存');
+    }
+  }
+
+  Future<void> resume(String id) async {
+    final item = findById(id);
+    if (item == null) return;
+    if (item.isCompleted && localFileExists(item)) return;
+    if (item.isActive) return;
+    await _enqueue(
+      sourceKey: item.sourceKey,
+      vodId: item.vodId,
+      name: item.name,
+      pic: item.pic,
+      sourceName: item.sourceName,
+      lineName: item.lineName,
+      episodeId: item.episodeId,
+      episodeTitle: item.episodeTitle,
+    );
+  }
+
   Future<void> cancel(String id) async {
     final token = _tokens.remove(id);
     if (token != null && !token.isCancelled) {
@@ -234,6 +303,7 @@ class OfflineCacheRepository extends ChangeNotifier {
       await _deleteFiles(item);
       _replace(_items.where((entry) => entry.id != id).toList());
     }
+    _syncKeepAlive(force: true);
   }
 
   Future<void> delete(String id) async {
@@ -242,6 +312,7 @@ class OfflineCacheRepository extends ChangeNotifier {
     if (item == null) return;
     await _deleteFiles(item);
     _replace(_items.where((entry) => entry.id != id).toList());
+    _syncKeepAlive(force: true);
   }
 
   Future<void> _enqueue({
@@ -268,6 +339,8 @@ class OfflineCacheRepository extends ChangeNotifier {
       return;
     }
 
+    await _keepAlive.ensurePermission();
+
     final item = OfflineCacheItem(
       sourceKey: sourceKey,
       vodId: vodId,
@@ -279,11 +352,12 @@ class OfflineCacheRepository extends ChangeNotifier {
       episodeTitle: episodeTitle,
       localPath: existing?.localPath ?? '',
       coverPath: existing?.coverPath ?? '',
-      bytes: 0,
+      bytes: existing?.bytes ?? 0,
+      totalBytes: existing?.totalBytes ?? 0,
       status: OfflineCacheStatus.queued,
-      progress: 0,
+      progress: existing?.progress ?? 0,
       error: '',
-      createdAtMs: DateTime.now().millisecondsSinceEpoch,
+      createdAtMs: existing?.createdAtMs ?? DateTime.now().millisecondsSinceEpoch,
     );
     _upsert(item, persist: true);
     if (!_queue.contains(id)) {
@@ -295,44 +369,55 @@ class OfflineCacheRepository extends ChangeNotifier {
     if (episode != null) {
       _pendingEpisodes[id] = episode;
     }
+    _syncKeepAlive(force: true);
     // 下载在后台排队执行，避免调用方一直等到缓存结束。
     unawaited(_pump());
   }
 
   final Map<String, Playable> _pendingPlayables = {};
   final Map<String, Episode> _pendingEpisodes = {};
+  final Set<String> _pausing = {};
 
   Future<void> _pump() async {
     if (_pumping) return;
     _pumping = true;
     try {
-      while (_queue.isNotEmpty) {
+      while (_queue.isNotEmpty && _running.length < _taskConcurrency) {
         final id = _queue.removeAt(0);
-        await _downloadOne(id);
+        final item = findById(id);
+        if (item == null || item.isPaused) continue;
+        if (item.isCompleted && localFileExists(item)) continue;
+        _running.add(id);
+        _downloader.setActiveTaskCount(_running.length);
+        unawaited(_runQueued(id));
       }
     } finally {
       _pumping = false;
+      if (_queue.isNotEmpty && _running.length < _taskConcurrency) {
+        unawaited(_pump());
+      }
+      _syncKeepAlive(force: true);
+    }
+  }
+
+  Future<void> _runQueued(String id) async {
+    try {
+      await _downloadOne(id);
+    } finally {
+      _running.remove(id);
+      _downloader.setActiveTaskCount(_running.length);
+      unawaited(_pump());
     }
   }
 
   Future<void> _downloadOne(String id) async {
     var item = findById(id);
     if (item == null) return;
+    if (item.isPaused) return;
     if (item.isCompleted && localFileExists(item)) return;
 
     final token = CancelToken();
     _tokens[id] = token;
-    _upsert(
-      item.copyWith(
-        status: OfflineCacheStatus.downloading,
-        progress: 0,
-        bytes: 0,
-        totalBytes: 0,
-        speedBytesPerSec: 0,
-        clearError: true,
-      ),
-      persist: true,
-    );
 
     Directory? dir;
     try {
@@ -342,38 +427,44 @@ class OfflineCacheRepository extends ChangeNotifier {
         throw const OfflineDownloadException('无法创建本地缓存目录');
       }
       dir = Directory('${root.path}/${_folderName(id)}');
-      if (await dir.exists()) {
-        await dir.delete(recursive: true);
-      }
       await dir.create(recursive: true);
 
       item = findById(id) ?? item;
+      if (item.isPaused) return;
+      final existingBytes = await _downloader.existingBytes(dir);
+      final totalBytes = item.totalBytes;
+      final progress = totalBytes > 0 && existingBytes > 0
+          ? (existingBytes / totalBytes).clamp(0.0, 0.99)
+          : item.progress;
+      _upsert(
+        item.copyWith(
+          status: OfflineCacheStatus.downloading,
+          progress: progress,
+          bytes: existingBytes > 0 ? existingBytes : item.bytes,
+          totalBytes: totalBytes,
+          speedBytesPerSec: 0,
+          clearError: true,
+        ),
+        persist: true,
+      );
+      _syncKeepAlive(force: true);
+
+      item = findById(id) ?? item;
+      // 续传时地址可能已过期，有已下载内容时重新解析。
+      if (existingBytes > 0) {
+        _pendingPlayables.remove(id);
+      }
       final playable = await _resolvePlayable(item);
       if (playable.isLocal) {
         throw const OfflineDownloadException('当前已是本地文件');
       }
       final coverFuture = _cacheCover(item, dir);
-      final result = await _downloader.download(
+      final result = await _downloadWithExpiredRetry(
+        id: id,
+        item: item,
         playable: playable,
-        directory: dir,
-        cancelToken: token,
-        onProgress: (progress) {
-          final current = findById(id);
-          if (current == null || current.status != OfflineCacheStatus.downloading) {
-            return;
-          }
-          final rate = _rates.putIfAbsent(id, _TransferRate.new);
-          _upsert(
-            current.copyWith(
-              progress: progress.progress.clamp(0.0, 1.0),
-              bytes: progress.receivedBytes,
-              totalBytes: progress.totalBytes,
-              speedBytesPerSec: rate.observe(progress.receivedBytes),
-            ),
-            persist: false,
-            throttle: true,
-          );
-        },
+        dir: dir,
+        token: token,
       );
       String coverPath = item.coverPath;
       try {
@@ -384,7 +475,6 @@ class OfflineCacheRepository extends ChangeNotifier {
 
       final latest = findById(id);
       if (latest == null) {
-        await _deleteDirectory(dir);
         return;
       }
       _upsert(
@@ -403,23 +493,47 @@ class OfflineCacheRepository extends ChangeNotifier {
       );
     } catch (e, st) {
       debugPrint('offline cache failed: $e\n$st');
-      if (dir != null) {
-        await _deleteDirectory(dir);
-      }
       final latest = findById(id);
       if (latest == null) return;
+      if (latest.isPaused || _pausing.contains(id) || _isPauseCancel(e)) {
+        final bytes =
+            dir != null ? await _downloader.existingBytes(dir) : latest.bytes;
+        final total = latest.totalBytes;
+        final progress = total > 0 && bytes > 0
+            ? (bytes / total).clamp(0.0, 0.99).toDouble()
+            : latest.progress;
+        _upsert(
+          latest.copyWith(
+            status: OfflineCacheStatus.paused,
+            progress: progress,
+            bytes: bytes,
+            totalBytes: total,
+            speedBytesPerSec: 0,
+            clearError: true,
+          ),
+          persist: true,
+        );
+        return;
+      }
       if (_isCancelled(e)) {
+        if (dir != null) {
+          await _deleteDirectory(dir);
+        }
         _replace(_items.where((entry) => entry.id != id).toList());
         return;
       }
+      final bytes = dir != null ? await _downloader.existingBytes(dir) : latest.bytes;
+      final total = latest.totalBytes;
+      final progress = total > 0 && bytes > 0
+          ? (bytes / total).clamp(0.0, 0.99)
+          : latest.progress;
       _upsert(
         latest.copyWith(
           status: OfflineCacheStatus.failed,
-          progress: 0,
+          progress: progress,
           error: _errorMessage(e),
-          localPath: '',
-          bytes: 0,
-          totalBytes: 0,
+          bytes: bytes,
+          totalBytes: total,
           speedBytesPerSec: 0,
         ),
         persist: true,
@@ -429,6 +543,52 @@ class OfflineCacheRepository extends ChangeNotifier {
       _rates.remove(id);
       _pendingPlayables.remove(id);
       _pendingEpisodes.remove(id);
+      _pausing.remove(id);
+      _syncKeepAlive(force: true);
+    }
+  }
+
+  Future<OfflineDownloadResult> _downloadWithExpiredRetry({
+    required String id,
+    required OfflineCacheItem item,
+    required Playable playable,
+    required Directory dir,
+    required CancelToken token,
+  }) async {
+    Future<OfflineDownloadResult> run(Playable current) {
+      return _downloader.download(
+        playable: current,
+        directory: dir,
+        cancelToken: token,
+        onProgress: (progress) {
+          final latest = findById(id);
+          if (latest == null || latest.status != OfflineCacheStatus.downloading) {
+            return;
+          }
+          final rate = _rates.putIfAbsent(id, _TransferRate.new);
+          _upsert(
+            latest.copyWith(
+              progress: progress.progress.clamp(0.0, 1.0),
+              bytes: progress.receivedBytes,
+              totalBytes: progress.totalBytes > 0
+                  ? progress.totalBytes
+                  : latest.totalBytes,
+              speedBytesPerSec: rate.observe(progress.receivedBytes),
+            ),
+            persist: false,
+            throttle: true,
+          );
+        },
+      );
+    }
+
+    try {
+      return await run(playable);
+    } catch (e) {
+      if (_isCancelled(e) || !_mightBeExpired(e)) rethrow;
+      _pendingPlayables.remove(id);
+      final refreshed = await _resolvePlayable(item);
+      return run(refreshed);
     }
   }
 
@@ -507,22 +667,41 @@ class OfflineCacheRepository extends ChangeNotifier {
         await root.create(recursive: true);
       }
       _root = root;
-      await _cleanupInterrupted();
+      await _restoreInterrupted();
     } catch (e) {
       debugPrint('offline cache dir failed: $e');
     }
   }
 
-  Future<void> _cleanupInterrupted() async {
+  Future<void> _restoreInterrupted() async {
     final root = _root;
     if (root == null) return;
+    var changed = false;
+    final next = <OfflineCacheItem>[];
     for (final item in _items) {
-      if (item.isFailed && item.localPath.isEmpty) {
-        await _deleteDirectory(
-          Directory('${root.path}/${_folderName(item.id)}'),
-        );
+      if (item.isCompleted) {
+        next.add(item);
+        continue;
+      }
+      final dir = Directory('${root.path}/${_folderName(item.id)}');
+      final bytes = await _downloader.existingBytes(dir);
+      if (bytes > 0 && bytes != item.bytes) {
+        final total = item.totalBytes;
+        final progress = total > 0
+            ? (bytes / total).clamp(0.0, 0.99)
+            : item.progress;
+        next.add(item.copyWith(bytes: bytes, progress: progress));
+        changed = true;
+      } else {
+        next.add(item);
       }
     }
+    if (changed) {
+      _items = next;
+      _persist();
+      notifyListeners();
+    }
+    _syncKeepAlive(force: true);
   }
 
   void _load() {
@@ -538,15 +717,11 @@ class OfflineCacheRepository extends ChangeNotifier {
       ];
       _items = [
         for (final item in loaded)
-          if (item.isActive)
+          if (item.isActive || item.isPaused)
             item.copyWith(
-              status: OfflineCacheStatus.failed,
-              progress: 0,
-              error: '下载中断，请重试',
-              localPath: '',
-              bytes: 0,
-              totalBytes: 0,
+              status: OfflineCacheStatus.paused,
               speedBytesPerSec: 0,
+              clearError: true,
             )
           else if (item.isCompleted && !localFileExists(item))
             item.copyWith(
@@ -554,8 +729,6 @@ class OfflineCacheRepository extends ChangeNotifier {
               progress: 0,
               error: '本地文件已丢失，请重新缓存',
               localPath: '',
-              bytes: 0,
-              totalBytes: 0,
               speedBytesPerSec: 0,
             )
           else
@@ -593,6 +766,8 @@ class OfflineCacheRepository extends ChangeNotifier {
     _items = next;
     if (throttle) {
       _notifyThrottled();
+      _persistThrottled();
+      _syncKeepAlive();
     } else {
       notifyListeners();
     }
@@ -605,6 +780,7 @@ class OfflineCacheRepository extends ChangeNotifier {
     _items = items;
     notifyListeners();
     _persist();
+    _syncKeepAlive(force: true);
   }
 
   void _notifyThrottled() {
@@ -617,6 +793,16 @@ class OfflineCacheRepository extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _persistThrottled() {
+    final now = DateTime.now();
+    if (_lastProgressPersist != null &&
+        now.difference(_lastProgressPersist!) < const Duration(seconds: 2)) {
+      return;
+    }
+    _lastProgressPersist = now;
+    _persist();
+  }
+
   Future<void> _persist() async {
     try {
       await _prefs.setString(
@@ -626,6 +812,53 @@ class OfflineCacheRepository extends ChangeNotifier {
     } catch (e) {
       debugPrint('offline cache save failed: $e');
     }
+  }
+
+  void _syncKeepAlive({bool force = false}) {
+    final active = [for (final item in _items) if (item.isActive) item];
+    final current = [
+      for (final item in active)
+        if (item.status == OfflineCacheStatus.downloading) item,
+    ];
+    final queuedCount = active.length - current.length;
+    final focus = current.isNotEmpty
+        ? current.first
+        : (active.isEmpty ? null : active.first);
+    var received = 0;
+    var total = 0;
+    var progressSum = 0.0;
+    var hasTotal = current.isNotEmpty;
+    for (final item in current) {
+      received += item.bytes;
+      if (item.totalBytes > 0) {
+        total += item.totalBytes;
+      } else {
+        hasTotal = false;
+      }
+      progressSum += item.progress;
+    }
+    final progress = current.isEmpty
+        ? (focus?.progress ?? 0)
+        : (hasTotal && total > 0
+            ? (received / total).clamp(0.0, 1.0)
+            : progressSum / current.length);
+    unawaited(
+      _keepAlive.sync(
+        hasActiveTasks: active.isNotEmpty,
+        filmName: current.length <= 1 ? (focus?.name ?? '') : '',
+        activeCount: active.length,
+        downloadingCount: current.length,
+        queuedCount: queuedCount,
+        receivedBytes: current.length > 1 && hasTotal
+            ? received
+            : (focus?.bytes ?? 0),
+        totalBytes: current.length > 1 && hasTotal
+            ? total
+            : (focus?.totalBytes ?? 0),
+        progress: progress,
+        force: force,
+      ),
+    );
   }
 
   Future<void> _deleteFiles(OfflineCacheItem item) async {
@@ -672,6 +905,10 @@ class OfflineCacheRepository extends ChangeNotifier {
     return _sourceRepository.displayNameOf(match);
   }
 
+  bool _isPauseCancel(Object error) {
+    return '$error'.contains('已暂停缓存');
+  }
+
   bool _isCancelled(Object error) {
     if (error is OfflineDownloadException && error.message.contains('取消')) {
       return true;
@@ -680,6 +917,21 @@ class OfflineCacheRepository extends ChangeNotifier {
       return true;
     }
     return '$error'.contains('已取消缓存') || '$error'.contains('cancelled');
+  }
+
+  bool _mightBeExpired(Object error) {
+    if (error is OfflineDownloadException) {
+      final message = error.message;
+      return message.contains('401') ||
+          message.contains('403') ||
+          message.contains('404') ||
+          message.contains('410');
+    }
+    if (error is DioException) {
+      final code = error.response?.statusCode ?? 0;
+      return code == 401 || code == 403 || code == 404 || code == 410;
+    }
+    return false;
   }
 
   String _errorMessage(Object error) {
@@ -744,6 +996,8 @@ class OfflineCacheRepository extends ChangeNotifier {
     }
     _tokens.clear();
     _rates.clear();
+    unawaited(_keepAlive.stop());
+    _keepAlive.detach();
     super.dispose();
   }
 }

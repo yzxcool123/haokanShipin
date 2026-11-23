@@ -3,8 +3,6 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart';
-
 import '../../domain/models/playable.dart';
 import 'json_http.dart';
 import 'm3u8_playlist.dart';
@@ -40,12 +38,68 @@ class OfflineDownloadProgress {
   final int totalBytes;
 }
 
-/// 将在线播放地址缓存到本地目录，支持整文件和 HLS 分片。
+class _HlsResource {
+  const _HlsResource({
+    required this.uri,
+    required this.name,
+    this.expectedLength = 0,
+  });
+
+  final Uri uri;
+  final String name;
+  final int expectedLength;
+}
+
+class _HlsResumeState {
+  const _HlsResumeState({
+    this.bandwidth = 0,
+    this.width,
+    this.height,
+    this.mediaCount = 0,
+  });
+
+  final int bandwidth;
+  final int? width;
+  final int? height;
+  final int mediaCount;
+
+  Map<String, dynamic> toJson() => {
+        'bandwidth': bandwidth,
+        'width': width,
+        'height': height,
+        'mediaCount': mediaCount,
+      };
+
+  factory _HlsResumeState.fromJson(Map<String, dynamic> json) {
+    return _HlsResumeState(
+      bandwidth: _asInt(json['bandwidth']),
+      width: _asNullableInt(json['width']),
+      height: _asNullableInt(json['height']),
+      mediaCount: _asInt(json['mediaCount']),
+    );
+  }
+
+  static int _asInt(Object? value) {
+    if (value is int) return value;
+    return int.tryParse('$value') ?? 0;
+  }
+
+  static int? _asNullableInt(Object? value) {
+    if (value == null) return null;
+    if (value is int) return value;
+    return int.tryParse('$value');
+  }
+}
+
+/// 将在线播放地址缓存到本地目录，支持整文件和 HLS 分片，并尽量断点续传。
 class OfflineMediaDownloader {
   OfflineMediaDownloader({Dio? client}) : _dio = client ?? _createClient();
 
   final Dio _dio;
-  static const _concurrency = 4;
+  static const _maxSegmentConcurrency = 4;
+  static const _minSegmentConcurrency = 2;
+  int _segmentConcurrency = _maxSegmentConcurrency;
+  static const _hlsStateName = 'hls_state.json';
 
   static Dio _createClient() {
     final dio = JsonHttp.createDefaultClient();
@@ -53,6 +107,23 @@ class OfflineMediaDownloader {
     dio.options.sendTimeout = const Duration(seconds: 30);
     dio.options.receiveTimeout = const Duration(seconds: 120);
     return dio;
+  }
+
+  /// 按同时进行的任务数收缩分片并发，避免多部下时连接数过高。
+  void setActiveTaskCount(int count) {
+    final tasks = count < 1 ? 1 : count;
+    if (tasks <= 1) {
+      _segmentConcurrency = _maxSegmentConcurrency;
+    } else if (tasks == 2) {
+      _segmentConcurrency = 3;
+    } else {
+      _segmentConcurrency = _minSegmentConcurrency;
+    }
+  }
+
+  /// 统计可续传的已下载字节（不含封面和未完成的临时分片）。
+  Future<int> existingBytes(Directory directory) async {
+    return _mediaBytes(directory);
   }
 
   Future<OfflineDownloadResult> download({
@@ -65,7 +136,12 @@ class OfflineMediaDownloader {
       throw const OfflineDownloadException('没有可缓存的播放地址');
     }
     await directory.create(recursive: true);
-    onProgress(const OfflineDownloadProgress(progress: 0));
+    final existing = await _mediaBytes(directory);
+    if (existing > 0) {
+      onProgress(OfflineDownloadProgress(progress: 0, receivedBytes: existing));
+    } else {
+      onProgress(const OfflineDownloadProgress(progress: 0));
+    }
     if (playable.isHls) {
       return _downloadHls(
         playlistUri: Uri.parse(playable.url),
@@ -90,12 +166,44 @@ class OfflineMediaDownloader {
     required void Function(OfflineDownloadProgress progress) onProgress,
   }) async {
     final uri = Uri.parse(playable.url);
+    final dest = File('${directory.path}/video${_extensionOf(uri, '.mp4')}');
     final temp = File('${directory.path}/download.tmp');
+
+    if (await dest.exists() && await dest.length() > 0) {
+      final header = await _readPrefix(dest, 32);
+      if (_looksLikePlaylist(header)) {
+        final text = _decodePlaylist(Uint8List.fromList(await dest.readAsBytes()));
+        await dest.delete();
+        if (await temp.exists()) await temp.delete();
+        return _downloadHlsFromText(
+          text: text,
+          playlistUri: uri,
+          headers: playable.headers,
+          directory: directory,
+          cancelToken: cancelToken,
+          onProgress: onProgress,
+        );
+      }
+      if (await temp.exists()) await temp.delete();
+      onProgress(
+        OfflineDownloadProgress(
+          progress: 1,
+          receivedBytes: await dest.length(),
+          totalBytes: await dest.length(),
+        ),
+      );
+      return OfflineDownloadResult(
+        localPath: dest.path,
+        bytes: await dest.length(),
+      );
+    }
+
     await _downloadToFile(
       uri,
       temp,
       headers: playable.headers,
       cancelToken: cancelToken,
+      resume: true,
       onReceiveProgress: (received, total) {
         final receivedBytes = received < 0 ? 0 : received;
         final totalBytes = (total != null && total > 0) ? total : 0;
@@ -123,21 +231,20 @@ class OfflineMediaDownloader {
         onProgress: onProgress,
       );
     }
-    final file = File('${directory.path}/video${_extensionOf(uri, '.mp4')}');
-    if (await file.exists()) {
-      await file.delete();
+    if (await dest.exists()) {
+      await dest.delete();
     }
-    await temp.rename(file.path);
+    await temp.rename(dest.path);
     onProgress(
       OfflineDownloadProgress(
         progress: 1,
-        receivedBytes: await file.length(),
-        totalBytes: await file.length(),
+        receivedBytes: await dest.length(),
+        totalBytes: await dest.length(),
       ),
     );
     return OfflineDownloadResult(
-      localPath: file.path,
-      bytes: await file.length(),
+      localPath: dest.path,
+      bytes: await dest.length(),
     );
   }
 
@@ -172,15 +279,21 @@ class OfflineMediaDownloader {
     required void Function(OfflineDownloadProgress progress) onProgress,
     int depth = 0,
     int bitrateBps = 0,
+    int? variantWidth,
+    int? variantHeight,
   }) async {
     final parsed = M3u8Playlist.parse(text, playlistUri);
     if (parsed.isMaster) {
       if (depth >= 2) {
         throw const OfflineDownloadException('播放列表层级过深，无法缓存');
       }
-      final variant = parsed.pickPreferredVariant();
+      final saved = await _readHlsState(directory);
+      final variant = _pickVariant(parsed, saved);
       if (variant == null) {
         throw const OfflineDownloadException('播放列表中没有可用的清晰度');
+      }
+      if (saved != null && !_sameVariant(saved, variant) && saved.mediaCount > 0) {
+        await _resetHlsMedia(directory);
       }
       final childText = await _getPlaylistText(
         variant.uri,
@@ -196,12 +309,30 @@ class OfflineMediaDownloader {
         onProgress: onProgress,
         depth: depth + 1,
         bitrateBps: variant.effectiveBandwidth,
+        variantWidth: variant.width,
+        variantHeight: variant.height,
       );
     }
 
     if (parsed.mediaUris.isEmpty) {
       throw const OfflineDownloadException('播放列表中没有可缓存的分片');
     }
+
+    final saved = await _readHlsState(directory);
+    if (saved != null &&
+        saved.mediaCount > 0 &&
+        saved.mediaCount != parsed.mediaUris.length) {
+      await _resetHlsMedia(directory);
+    }
+    await _writeHlsState(
+      directory,
+      _HlsResumeState(
+        bandwidth: bitrateBps,
+        width: variantWidth ?? saved?.width,
+        height: variantHeight ?? saved?.height,
+        mediaCount: parsed.mediaUris.length,
+      ),
+    );
 
     final localNames = <String, String>{};
     var keyIndex = 0;
@@ -226,7 +357,6 @@ class OfflineMediaDownloader {
       localNames[key] = name;
     }
 
-    final resources = localNames.entries.toList();
     final rangeTotal = _totalFromByteRanges(parsed.mediaUris);
     final estimatedTotal = rangeTotal > 0
         ? rangeTotal
@@ -237,6 +367,30 @@ class OfflineMediaDownloader {
     final inflight = <String, int>{};
     var completedCount = 0;
     var completedBytes = 0;
+    final pending = <_HlsResource>[];
+    final seenFiles = <String>{};
+    for (final item in parsed.mediaUris) {
+      final key = item.uri.toString();
+      final name = localNames[key];
+      if (name == null || !seenFiles.add(name)) continue;
+      final dest = File('${directory.path}/$name');
+      final expected = _byteRangeLength(item.byteRange);
+      if (await _isCompleteFile(dest, expected)) {
+        completedBytes += await dest.length();
+        completedCount += 1;
+        continue;
+      }
+      if (await dest.exists()) {
+        await dest.delete();
+      }
+      final part = File('${dest.path}.part');
+      if (await part.exists()) {
+        await part.delete();
+      }
+      pending.add(
+        _HlsResource(uri: item.uri, name: name, expectedLength: expected),
+      );
+    }
 
     void emit({bool done = false}) {
       final received = completedBytes +
@@ -244,17 +398,21 @@ class OfflineMediaDownloader {
       var totalBytes = estimatedTotal;
       if (rangeTotal <= 0 && completedCount >= 2) {
         final predicted =
-            ((completedBytes / completedCount) * resources.length).round();
+            ((completedBytes / completedCount) * (pending.length + completedCount))
+                .round();
         if (predicted > 0) totalBytes = predicted;
       }
       if (totalBytes > 0 && totalBytes < received) {
         totalBytes = received;
       }
+      final all = pending.length + completedCount;
       final progress = done
           ? 1.0
           : totalBytes > 0
-              ? (received / totalBytes).clamp(0.0, 0.99)
-              : (completedCount / (resources.length + 1)).clamp(0.0, 0.99);
+              ? (received / totalBytes).clamp(0.0, 0.99).toDouble()
+              : (all > 0
+                  ? (completedCount / (all + 1)).clamp(0.0, 0.99).toDouble()
+                  : 0.0);
       onProgress(
         OfflineDownloadProgress(
           progress: progress,
@@ -264,26 +422,37 @@ class OfflineMediaDownloader {
       );
     }
 
-    await _runLimited(resources, _concurrency, (entry) async {
+    emit();
+    await _runLimited(pending, _segmentConcurrency, (resource) async {
       _throwIfCancelled(cancelToken);
-      final file = File('${directory.path}/${entry.value}');
-      inflight[entry.key] = 0;
+      final dest = File('${directory.path}/${resource.name}');
+      final part = File('${dest.path}.part');
+      inflight[resource.name] = 0;
       try {
         await _downloadToFile(
-          Uri.parse(entry.key),
-          file,
+          resource.uri,
+          part,
           headers: headers,
           cancelToken: cancelToken,
+          expectedLength: resource.expectedLength,
           onReceiveProgress: (received, _) {
-            inflight[entry.key] = received < 0 ? 0 : received;
+            inflight[resource.name] = received < 0 ? 0 : received;
             emit();
           },
         );
+        if (resource.expectedLength > 0 &&
+            await part.length() != resource.expectedLength) {
+          throw const OfflineDownloadException('分片下载不完整');
+        }
+        if (await dest.exists()) {
+          await dest.delete();
+        }
+        await part.rename(dest.path);
       } finally {
-        inflight.remove(entry.key);
+        inflight.remove(resource.name);
       }
-      if (await file.exists()) {
-        completedBytes += await file.length();
+      if (await dest.exists()) {
+        completedBytes += await dest.length();
       }
       completedCount += 1;
       emit();
@@ -296,6 +465,93 @@ class OfflineMediaDownloader {
       localPath: index.path,
       bytes: await _directoryBytes(directory),
     );
+  }
+
+  M3u8Variant? _pickVariant(M3u8Playlist parsed, _HlsResumeState? saved) {
+    if (saved != null && parsed.variants.isNotEmpty) {
+      final exact = [
+        for (final item in parsed.variants)
+          if (item.effectiveBandwidth == saved.bandwidth &&
+              item.width == saved.width &&
+              item.height == saved.height)
+            item,
+      ];
+      if (exact.isNotEmpty) return exact.first;
+      final sameRes = [
+        for (final item in parsed.variants)
+          if (item.width == saved.width && item.height == saved.height) item,
+      ];
+      if (sameRes.isNotEmpty) {
+        sameRes.sort(
+          (a, b) => (a.effectiveBandwidth - saved.bandwidth)
+              .abs()
+              .compareTo((b.effectiveBandwidth - saved.bandwidth).abs()),
+        );
+        return sameRes.first;
+      }
+    }
+    return parsed.pickPreferredVariant();
+  }
+
+  bool _sameVariant(_HlsResumeState saved, M3u8Variant variant) {
+    if (saved.width != null &&
+        saved.height != null &&
+        (saved.width != variant.width || saved.height != variant.height)) {
+      return false;
+    }
+    if (saved.bandwidth > 0 && saved.bandwidth != variant.effectiveBandwidth) {
+      return false;
+    }
+    return true;
+  }
+
+  Future<_HlsResumeState?> _readHlsState(Directory directory) async {
+    final file = File('${directory.path}/$_hlsStateName');
+    if (!await file.exists()) return null;
+    try {
+      final decoded = jsonDecode(await file.readAsString());
+      if (decoded is Map) {
+        return _HlsResumeState.fromJson(Map<String, dynamic>.from(decoded));
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<void> _writeHlsState(Directory directory, _HlsResumeState state) async {
+    final file = File('${directory.path}/$_hlsStateName');
+    await file.writeAsString(jsonEncode(state.toJson()), flush: true);
+  }
+
+  Future<void> _resetHlsMedia(Directory directory) async {
+    if (!await directory.exists()) return;
+    await for (final entity in directory.list(followLinks: false)) {
+      if (entity is! File) continue;
+      final name = entity.uri.pathSegments.isEmpty
+          ? entity.path
+          : entity.uri.pathSegments.last;
+      final reset = name.startsWith('seg_') ||
+          name.startsWith('key_') ||
+          name.startsWith('init_') ||
+          name.endsWith('.part') ||
+          name == 'index.m3u8' ||
+          name == _hlsStateName;
+      if (!reset) continue;
+      try {
+        await entity.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<bool> _isCompleteFile(File file, int expectedLength) async {
+    if (!await file.exists()) return false;
+    try {
+      final length = await file.length();
+      if (length <= 0) return false;
+      if (expectedLength > 0) return length == expectedLength;
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<void> _runLimited<T>(
@@ -384,27 +640,22 @@ class OfflineMediaDownloader {
     required Map<String, String> headers,
     required CancelToken cancelToken,
     void Function(int received, int? total)? onReceiveProgress,
+    bool resume = false,
+    int expectedLength = 0,
   }) async {
     Object? lastError;
     for (var attempt = 0; attempt < 3; attempt++) {
       _throwIfCancelled(cancelToken);
       try {
-        await _dio.download(
-          uri.toString(),
-          file.path,
+        await _downloadToFileOnce(
+          uri,
+          file,
+          headers: headers,
           cancelToken: cancelToken,
           onReceiveProgress: onReceiveProgress,
-          options: Options(
-            headers: _headersOf(headers),
-            followRedirects: true,
-            receiveTimeout: const Duration(seconds: 120),
-            validateStatus: (status) =>
-                status != null && status >= 200 && status < 300,
-          ),
+          resume: resume,
+          expectedLength: expectedLength,
         );
-        if (!await file.exists() || await file.length() <= 0) {
-          throw const OfflineDownloadException('分片下载不完整');
-        }
         return;
       } on DioException catch (e) {
         lastError = e;
@@ -412,8 +663,9 @@ class OfflineMediaDownloader {
         if (attempt == 2 || !_shouldRetry(e)) {
           throw OfflineDownloadException(_messageFromDio(e));
         }
-      } on OfflineDownloadException {
-        rethrow;
+      } on OfflineDownloadException catch (e) {
+        lastError = e;
+        if (e.message.contains('已取消') || attempt == 2) rethrow;
       } catch (e) {
         lastError = e;
         if (attempt == 2) {
@@ -422,6 +674,110 @@ class OfflineMediaDownloader {
       }
     }
     throw OfflineDownloadException(_messageFromError(lastError));
+  }
+
+  Future<void> _downloadToFileOnce(
+    Uri uri,
+    File file, {
+    required Map<String, String> headers,
+    required CancelToken cancelToken,
+    void Function(int received, int? total)? onReceiveProgress,
+    required bool resume,
+    required int expectedLength,
+  }) async {
+    var existing = 0;
+    if (resume && await file.exists()) {
+      existing = await file.length();
+    } else if (!resume && await file.exists()) {
+      await file.delete();
+    }
+
+    if (expectedLength > 0 && existing > expectedLength) {
+      await file.delete();
+      existing = 0;
+    }
+    if (expectedLength > 0 && existing == expectedLength) {
+      onReceiveProgress?.call(existing, expectedLength);
+      return;
+    }
+
+    final requestHeaders = {
+      ..._headersOf(headers),
+      if (resume && existing > 0) HttpHeaders.rangeHeader: 'bytes=$existing-',
+    };
+    final response = await _dio.get<ResponseBody>(
+      uri.toString(),
+      cancelToken: cancelToken,
+      options: Options(
+        headers: requestHeaders,
+        responseType: ResponseType.stream,
+        followRedirects: true,
+        receiveTimeout: const Duration(seconds: 120),
+        validateStatus: (status) =>
+            status != null &&
+            (status == 200 || status == 206 || status == 416),
+      ),
+    );
+
+    final status = response.statusCode ?? 0;
+    if (status == 416) {
+      final total = _totalFromContentRange(response.headers) ?? expectedLength;
+      if (total > 0 && existing == total) {
+        onReceiveProgress?.call(existing, total);
+        return;
+      }
+      if (await file.exists()) await file.delete();
+      throw const OfflineDownloadException('分片下载不完整');
+    }
+
+    final contentLength = _contentLength(response.headers);
+    final rangeTotal = _totalFromContentRange(response.headers);
+    final total = status == 206
+        ? (rangeTotal ?? (contentLength != null ? existing + contentLength : expectedLength))
+        : (contentLength ?? expectedLength);
+
+    final append = status == 206 && existing > 0;
+    if (status == 206) {
+      final start = _startFromContentRange(response.headers);
+      if (start != null && start != existing) {
+        if (await file.exists()) await file.delete();
+        throw const OfflineDownloadException('分片下载不完整');
+      }
+    }
+    if (!append) {
+      existing = 0;
+    }
+
+    final raf = await file.open(mode: append ? FileMode.append : FileMode.write);
+    var written = existing;
+    try {
+      final body = response.data;
+      if (body == null) {
+        throw const OfflineDownloadException('分片下载不完整');
+      }
+      await for (final chunk in body.stream) {
+        _throwIfCancelled(cancelToken);
+        if (chunk.isEmpty) continue;
+        await raf.writeFrom(chunk);
+        written += chunk.length;
+        onReceiveProgress?.call(written, total > 0 ? total : null);
+      }
+      await raf.flush();
+    } finally {
+      await raf.close();
+    }
+
+    final length = await file.exists() ? await file.length() : 0;
+    if (length <= 0) {
+      throw const OfflineDownloadException('分片下载不完整');
+    }
+    final expected = expectedLength > 0 ? expectedLength : total;
+    if (expected > 0 && length != expected) {
+      if (!resume && await file.exists()) {
+        await file.delete();
+      }
+      throw const OfflineDownloadException('分片下载不完整');
+    }
   }
 
   Map<String, String> _headersOf(Map<String, String> headers) {
@@ -440,6 +796,9 @@ class OfflineMediaDownloader {
       case DioExceptionType.connectionError:
       case DioExceptionType.unknown:
         return true;
+      case DioExceptionType.badResponse:
+        final code = e.response?.statusCode ?? 0;
+        return code == 416 || code >= 500;
       default:
         return false;
     }
@@ -511,6 +870,30 @@ class OfflineMediaDownloader {
     return (bitsPerSec / 8 * duration).round();
   }
 
+  int? _contentLength(Headers headers) {
+    final value = headers.value(Headers.contentLengthHeader);
+    if (value == null) return null;
+    return int.tryParse(value);
+  }
+
+  int? _totalFromContentRange(Headers headers) {
+    final raw = headers.value(HttpHeaders.contentRangeHeader);
+    if (raw == null || raw.isEmpty) return null;
+    final match = RegExp(r'bytes\s+(\d+)-(\d+)/(\d+|\*)').firstMatch(raw);
+    final total = match?.group(3);
+    if (total == null || total == '*') return null;
+    return int.tryParse(total);
+  }
+
+  int? _startFromContentRange(Headers headers) {
+    final raw = headers.value(HttpHeaders.contentRangeHeader);
+    if (raw == null || raw.isEmpty) return null;
+    final match = RegExp(r'bytes\s+(\d+)-(\d+)/(\d+|\*)').firstMatch(raw);
+    final start = match?.group(1);
+    if (start == null) return null;
+    return int.tryParse(start);
+  }
+
   String _extensionOf(Uri uri, String fallback) {
     final path = uri.path.toLowerCase();
     final dot = path.lastIndexOf('.');
@@ -531,6 +914,27 @@ class OfflineMediaDownloader {
           total += await entity.length();
         } catch (_) {}
       }
+    }
+    return total;
+  }
+
+  Future<int> _mediaBytes(Directory directory) async {
+    var total = 0;
+    if (!await directory.exists()) return 0;
+    await for (final entity in directory.list(recursive: true, followLinks: false)) {
+      if (entity is! File) continue;
+      final name = entity.uri.pathSegments.isEmpty
+          ? entity.path
+          : entity.uri.pathSegments.last;
+      if (name == _hlsStateName ||
+          name.endsWith('.part') ||
+          name == 'cover.jpg' ||
+          name.startsWith('cover.')) {
+        continue;
+      }
+      try {
+        total += await entity.length();
+      } catch (_) {}
     }
     return total;
   }

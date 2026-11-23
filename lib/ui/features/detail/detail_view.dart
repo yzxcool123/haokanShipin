@@ -303,6 +303,8 @@ class _DetailViewState extends State<DetailView> {
                         onCache: () => _cache(episode),
                         onCancel: () => vm.cancelCache(episode),
                         onRetry: () => _retryCache(episode),
+                        onPause: () => vm.pauseCache(episode),
+                        onResume: () => vm.resumeCache(episode),
                       ),
                   ],
                 ),
@@ -324,6 +326,8 @@ class _EpisodeChip extends StatelessWidget {
     required this.onCache,
     required this.onCancel,
     required this.onRetry,
+    required this.onPause,
+    required this.onResume,
   });
 
   final String title;
@@ -333,6 +337,8 @@ class _EpisodeChip extends StatelessWidget {
   final VoidCallback onCache;
   final VoidCallback onCancel;
   final VoidCallback onRetry;
+  final VoidCallback onPause;
+  final VoidCallback onResume;
 
   @override
   Widget build(BuildContext context) {
@@ -359,6 +365,8 @@ class _EpisodeChip extends StatelessWidget {
                 onCache: onCache,
                 onCancel: onCancel,
                 onRetry: onRetry,
+                onPause: onPause,
+                onResume: onResume,
                 iconSize: 18,
                 padding: const EdgeInsets.all(6),
               ),

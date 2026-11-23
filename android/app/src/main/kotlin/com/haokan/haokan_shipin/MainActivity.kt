@@ -13,6 +13,7 @@ import java.util.concurrent.Executors
 class MainActivity : FlutterActivity() {
     private val storageChannel = "haokan_shipin/device_storage"
     private val storageExecutor = Executors.newSingleThreadExecutor()
+    private val downloadKeepAliveChannel = DownloadKeepAliveChannel(this)
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -37,6 +38,18 @@ class MainActivity : FlutterActivity() {
                     result.notImplemented()
                 }
             }
+        downloadKeepAliveChannel.register(flutterEngine)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        if (downloadKeepAliveChannel.onRequestPermissionsResult(requestCode, grantResults)) {
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
     private fun collectStorageInfo(): Map<String, Any> {

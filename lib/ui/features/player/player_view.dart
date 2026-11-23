@@ -908,6 +908,26 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _pauseCache() async {
+    final item = _cacheItem;
+    if (item == null) return;
+    await widget.offlineCacheRepository.pause(item.id);
+  }
+
+  Future<void> _resumeCache() async {
+    final item = _cacheItem;
+    try {
+      if (item == null) {
+        await _cacheCurrent();
+        return;
+      }
+      await widget.offlineCacheRepository.resume(item.id);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+    }
+  }
+
   Widget _absorbVerticalSwipe(Widget child) {
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
@@ -1023,6 +1043,8 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
                         onCache: _cacheCurrent,
                         onCancel: _cancelCache,
                         onRetry: _retryCache,
+                        onPause: _pauseCache,
+                        onResume: _resumeCache,
                         color: Colors.white,
                         iconSize: 22,
                       ),

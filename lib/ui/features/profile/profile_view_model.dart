@@ -48,9 +48,14 @@ class ProfileViewModel extends ChangeNotifier {
   String get downloadSubtitle {
     final completed = downloadCount;
     final active = downloadingCount;
-    if (completed == 0 && active == 0) return '暂无缓存';
-    if (completed == 0) return '下载中';
-    if (active > 0) return '$completed 集 · 下载中';
+    final paused = _offlineCacheRepository.pausedCount;
+    if (completed == 0 && active == 0 && paused == 0) return '暂无缓存';
+    if (active > 0) {
+      return completed == 0 ? '下载中' : '$completed 集 · 下载中';
+    }
+    if (paused > 0) {
+      return completed == 0 ? '已暂停' : '$completed 集 · 已暂停';
+    }
     return '$completed 集';
   }
 

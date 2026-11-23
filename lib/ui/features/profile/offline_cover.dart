@@ -79,6 +79,14 @@ String offlineStatusText(OfflineCacheItem item) {
         parts.add('已下载 ${formatByteSize(item.bytes)}');
       }
       return parts.join(' · ');
+    case OfflineCacheStatus.paused:
+      final percent = (item.progress * 100).clamp(0, 100).round();
+      final parts = <String>['已暂停'];
+      if (percent > 0) parts.add('$percent%');
+      if (item.bytes > 0) {
+        parts.add('已下载 ${formatByteSize(item.bytes)}');
+      }
+      return parts.join(' · ');
     case OfflineCacheStatus.completed:
       return item.bytes > 0 ? formatByteSize(item.bytes) : '已缓存';
     case OfflineCacheStatus.failed:

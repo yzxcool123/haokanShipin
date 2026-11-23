@@ -1,4 +1,6 @@
+import AVFoundation
 import Flutter
+import MediaPlayer
 import UIKit
 
 @main
@@ -13,6 +15,148 @@ import UIKit
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
     DeviceStorageChannel.register(with: engineBridge.applicationRegistrar.messenger())
+    DownloadKeepAliveChannel.register(with: engineBridge.applicationRegistrar.messenger())
+  }
+}
+
+private enum DownloadKeepAliveChannel {
+  static let name = "haokan_shipin/download_keep_alive"
+  private static var enabled = false
+  private static var player: AVAudioPlayer?
+  private static var sessionActive = false
+  private static var observersReady = false
+
+  static func register(with messenger: FlutterBinaryMessenger) {
+    installObservers()
+    let channel = FlutterMethodChannel(name: name, binaryMessenger: messenger)
+    channel.setMethodCallHandler { call, result in
+      switch call.method {
+      case "setEnabled":
+        let args = call.arguments as? [String: Any]
+        let value = args?["enabled"] as? Bool ?? false
+        setEnabled(value)
+        result(true)
+      case "ensureNotificationPermission", "start", "stop":
+        result(true)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+  }
+
+  private static func installObservers() {
+    guard !observersReady else { return }
+    observersReady = true
+    let center = NotificationCenter.default
+    center.addObserver(
+      forName: UIApplication.didEnterBackgroundNotification,
+      object: nil,
+      queue: .main
+    ) { _ in
+      if enabled { startIfNeeded() }
+    }
+    center.addObserver(
+      forName: UIApplication.willEnterForegroundNotification,
+      object: nil,
+      queue: .main
+    ) { _ in
+      stopIfNeeded()
+    }
+    center.addObserver(
+      forName: UIScene.didEnterBackgroundNotification,
+      object: nil,
+      queue: .main
+    ) { _ in
+      if enabled { startIfNeeded() }
+    }
+    center.addObserver(
+      forName: UIScene.willEnterForegroundNotification,
+      object: nil,
+      queue: .main
+    ) { _ in
+      stopIfNeeded()
+    }
+  }
+
+  private static func setEnabled(_ value: Bool) {
+    enabled = value
+    if value {
+      if UIApplication.shared.applicationState != .active {
+        startIfNeeded()
+      }
+    } else {
+      stopIfNeeded()
+    }
+  }
+
+  private static func startIfNeeded() {
+    guard enabled else { return }
+    if player?.isPlaying == true, sessionActive { return }
+    do {
+      let session = AVAudioSession.sharedInstance()
+      try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+      try session.setActive(true)
+      sessionActive = true
+      if player == nil {
+        let audio = try AVAudioPlayer(data: silentWav())
+        audio.numberOfLoops = -1
+        audio.volume = 0
+        audio.prepareToPlay()
+        player = audio
+      }
+      player?.play()
+      MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    } catch {
+      sessionActive = false
+      player?.stop()
+      player = nil
+    }
+  }
+
+  private static func stopIfNeeded() {
+    player?.stop()
+    player = nil
+    MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    if sessionActive {
+      try? AVAudioSession.sharedInstance().setActive(
+        false,
+        options: [.notifyOthersOnDeactivation]
+      )
+      sessionActive = false
+    }
+  }
+
+  private static func silentWav() -> Data {
+    let sampleRate: UInt32 = 8000
+    let samples: UInt32 = 8000
+    let dataSize = samples * 2
+    var data = Data()
+    func appendString(_ value: String) {
+      data.append(contentsOf: value.utf8)
+    }
+    func appendU32(_ value: UInt32) {
+      var little = value.littleEndian
+      data.append(Data(bytes: &little, count: 4))
+    }
+    func appendU16(_ value: UInt16) {
+      var little = value.littleEndian
+      data.append(Data(bytes: &little, count: 2))
+    }
+    appendString("RIFF")
+    appendU32(36 + dataSize)
+    appendString("WAVE")
+    appendString("fmt ")
+    appendU32(16)
+    appendU16(1)
+    appendU16(1)
+    appendU32(sampleRate)
+    appendU32(sampleRate * 2)
+    appendU16(2)
+    appendU16(16)
+    appendString("data")
+    appendU32(dataSize)
+    data.append(Data(count: Int(dataSize)))
+    return data
   }
 }
 

@@ -129,14 +129,24 @@ class DetailViewModel extends ChangeNotifier {
     if (line == null) return const [];
     return [
       for (final episode in line.episodes)
-        if (!_offlineCacheRepository.isCompleted(
-          sourceKey: sourceKey,
-          vodId: vodId,
-          lineName: line.name,
-          episodeId: episode.id,
-        ))
+        if (_shouldOfferBatchCache(episode, line.name))
           episode,
     ];
+  }
+
+  bool _shouldOfferBatchCache(Episode episode, String lineName) {
+    final item = _offlineCacheRepository.findEpisode(
+      sourceKey: sourceKey,
+      vodId: vodId,
+      lineName: lineName,
+      episodeId: episode.id,
+    );
+    if (item == null) return true;
+    if (item.isCompleted && _offlineCacheRepository.localFileExists(item)) {
+      return false;
+    }
+    if (item.isActive || item.isPaused) return false;
+    return true;
   }
 
   Future<void> cacheEpisode(Episode episode) {
@@ -175,6 +185,18 @@ class DetailViewModel extends ChangeNotifier {
     final item = cacheItemOf(episode);
     if (item == null) return cacheEpisode(episode);
     return _offlineCacheRepository.retry(item.id);
+  }
+
+  Future<void> pauseCache(Episode episode) {
+    final item = cacheItemOf(episode);
+    if (item == null) return Future.value();
+    return _offlineCacheRepository.pause(item.id);
+  }
+
+  Future<void> resumeCache(Episode episode) {
+    final item = cacheItemOf(episode);
+    if (item == null) return cacheEpisode(episode);
+    return _offlineCacheRepository.resume(item.id);
   }
 
   int _preferredLineIndex(List<PlayLine> lines) {

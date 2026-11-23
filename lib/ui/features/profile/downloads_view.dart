@@ -24,6 +24,10 @@ class DownloadsView extends StatelessWidget {
       await offlineCacheRepository.retry(item.id);
       return;
     }
+    if (item.isPaused) {
+      messenger.showSnackBar(const SnackBar(content: Text('已暂停，点继续后才会下载')));
+      return;
+    }
     if (item.isActive) {
       messenger.showSnackBar(const SnackBar(content: Text('正在缓存，请稍候')));
       return;
@@ -230,6 +234,10 @@ class DownloadsView extends StatelessWidget {
                                   onTap: () => _open(pageContext, item),
                                   onRetry: () =>
                                       offlineCacheRepository.retry(item.id),
+                                  onPause: () =>
+                                      offlineCacheRepository.pause(item.id),
+                                  onResume: () =>
+                                      offlineCacheRepository.resume(item.id),
                                   onRemove: () => _remove(pageContext, item),
                                 ),
                               ),
@@ -253,10 +261,12 @@ class DownloadsView extends StatelessWidget {
   String _summaryText(OfflineCacheRepository repository) {
     final completed = repository.completedCount;
     final active = repository.activeCount;
+    final paused = repository.pausedCount;
     final size = formatByteSize(repository.totalBytes);
     final parts = <String>[
       if (completed > 0) '已缓存 $completed 集',
       if (active > 0) '$active 集下载中',
+      if (paused > 0) '$paused 集已暂停',
       if (repository.totalBytes > 0) '占用 $size',
     ];
     return parts.isEmpty ? '缓存任务' : parts.join(' · ');
@@ -269,6 +279,8 @@ String _removeTitle(OfflineCacheItem item) {
       return '取消缓存';
     case OfflineCacheStatus.downloading:
       return '取消下载';
+    case OfflineCacheStatus.paused:
+      return '取消缓存';
     case OfflineCacheStatus.completed:
       return '删除缓存';
     case OfflineCacheStatus.failed:
@@ -282,6 +294,8 @@ String _removeMessage(OfflineCacheItem item) {
       return '确认取消这次缓存吗？';
     case OfflineCacheStatus.downloading:
       return '确认取消下载并删除已下的不完整文件吗？';
+    case OfflineCacheStatus.paused:
+      return '确认取消这次缓存并删除已下的不完整文件吗？';
     case OfflineCacheStatus.completed:
       return '确认删除这份离线缓存吗？';
     case OfflineCacheStatus.failed:
@@ -293,6 +307,7 @@ String _removedSnackText(OfflineCacheStatus status) {
   switch (status) {
     case OfflineCacheStatus.queued:
     case OfflineCacheStatus.downloading:
+    case OfflineCacheStatus.paused:
       return '已取消缓存';
     case OfflineCacheStatus.completed:
       return '已删除缓存';
@@ -306,19 +321,23 @@ class _DownloadTile extends StatelessWidget {
     required this.item,
     required this.onTap,
     required this.onRetry,
+    required this.onPause,
+    required this.onResume,
     required this.onRemove,
   });
 
   final OfflineCacheItem item;
   final VoidCallback onTap;
   final VoidCallback onRetry;
+  final VoidCallback onPause;
+  final VoidCallback onResume;
   final VoidCallback onRemove;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     final statusText = offlineStatusText(item);
-    final removeTooltip = item.isActive
+    final removeTooltip = item.isActive || item.isPaused
         ? '取消缓存'
         : item.isFailed
             ? '移除记录'
@@ -369,11 +388,13 @@ class _DownloadTile extends StatelessWidget {
                                     : scheme.onSurface.withValues(alpha: 0.62),
                               ),
                         ),
-                        if (item.isActive) ...[
+                        if (item.isActive || item.isPaused) ...[
                           const SizedBox(height: 8),
                           LinearProgressIndicator(
                             minHeight: 3,
-                            value: item.status == OfflineCacheStatus.downloading &&
+                            value: (item.isPaused ||
+                                        item.status ==
+                                            OfflineCacheStatus.downloading) &&
                                     item.progress > 0
                                 ? item.progress.clamp(0.05, 1.0)
                                 : null,
@@ -390,6 +411,18 @@ class _DownloadTile extends StatelessWidget {
             ),
           ),
         ),
+        if (item.isActive)
+          IconButton(
+            tooltip: '暂停缓存',
+            onPressed: onPause,
+            icon: const Icon(Icons.pause_rounded),
+          ),
+        if (item.isPaused)
+          IconButton(
+            tooltip: '继续缓存',
+            onPressed: onResume,
+            icon: const Icon(Icons.play_arrow_rounded),
+          ),
         if (item.isFailed)
           IconButton(
             tooltip: '重新缓存',
@@ -400,7 +433,9 @@ class _DownloadTile extends StatelessWidget {
           tooltip: removeTooltip,
           onPressed: onRemove,
           icon: Icon(
-            item.isActive ? Icons.close_rounded : Icons.delete_outline_rounded,
+            item.isActive || item.isPaused
+                ? Icons.close_rounded
+                : Icons.delete_outline_rounded,
             color: scheme.onSurface.withValues(alpha: 0.55),
           ),
         ),
