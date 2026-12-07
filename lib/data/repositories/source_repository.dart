@@ -28,6 +28,7 @@ class SourceListCatalog {
   final String url;
   final bool pinHuangguo;
   final bool useBundledFallback;
+
   /// 只保留苹果 CMS（type 1）且带 http(s) 接口的源，用于 TVBox 完整配置。
   final bool cmsOnly;
 }
@@ -102,6 +103,26 @@ class SourceRepository extends ChangeNotifier {
     return list != null && list.isNotEmpty;
   }
 
+  /// 当前选中源所在的列表。优先返回当前 tab；自定义源会出现在每个 tab 中。
+  /// 尚未加载（且无缓存）的列表无法判断，返回 null 表示在已加载列表中找不到。
+  String? listIdContaining(String key) {
+    bool contains(String listId) {
+      final remote = _listSources[listId] ?? const <MediaSource>[];
+      final byKey = <String, MediaSource>{};
+      for (final source in [...remote, ..._custom]) {
+        byKey[source.key] = source;
+      }
+      return _visibleInMode(byKey.values.toList())
+          .any((item) => item.key == key);
+    }
+
+    if (contains(_activeListId)) return _activeListId;
+    for (final catalog in sourceLists) {
+      if (catalog.id == _activeListId) continue;
+      if (contains(catalog.id)) return catalog.id;
+    }
+    return null;
+  }
 
   /// 所有已加载列表与自定义源，不受当前 tab 和模式过滤。
   List<MediaSource> get allSources {

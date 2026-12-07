@@ -16,6 +16,8 @@ class SourcesViewModel extends ChangeNotifier {
   String get activeListId => _sourceRepository.activeListId;
   List<MediaSource> get sources => _sourceRepository.sources;
   MediaSource? get current => _sourceRepository.current;
+  String? listIdContaining(String key) =>
+      _sourceRepository.listIdContaining(key);
   bool refreshing = false;
   String? message;
 

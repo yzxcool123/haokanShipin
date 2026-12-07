@@ -14,21 +14,51 @@ class SourcesView extends StatefulWidget {
 
 class _SourcesViewState extends State<SourcesView>
     with SingleTickerProviderStateMixin {
+  static const _listTopPadding = 8.0;
+  static const _estimatedItemHeight = 88.0;
+  static const _maxLayoutAttempts = 12;
+
   late final TabController _tabController;
+  final _scrollController = ScrollController();
+  final _selectedItemKey = GlobalKey();
+
+  /// 进入页面后只自动定位一次；成功、放弃或用户手动滚动/切 tab 后不再拉回。
+  bool _locateSettled = false;
+  bool _locateScheduled = false;
+  bool _programmaticScroll = false;
+  bool _programmaticTabChange = false;
+  String? _pendingListId;
+  int _layoutAttempts = 0;
 
   SourcesViewModel get viewModel => widget.viewModel;
 
   @override
   void initState() {
     super.initState();
+    viewModel.addListener(_onViewModelChanged);
+
     final lists = viewModel.lists;
-    final initial = lists.indexWhere((item) => item.id == viewModel.activeListId);
+    final currentKey = viewModel.current?.key;
+    final targetListId = currentKey == null
+        ? viewModel.activeListId
+        : (viewModel.listIdContaining(currentKey) ?? viewModel.activeListId);
+    final initial = lists.indexWhere((item) => item.id == targetListId);
     _tabController = TabController(
       length: lists.length,
       vsync: this,
       initialIndex: initial < 0 ? 0 : initial,
     );
     _tabController.addListener(_onTabChanged);
+
+    if (targetListId != viewModel.activeListId) {
+      _startListSwitch(targetListId);
+    }
+    _scheduleLocate();
+  }
+
+  void _onViewModelChanged() {
+    if (_locateSettled) return;
+    _scheduleLocate();
   }
 
   void _onTabChanged() {
@@ -38,15 +68,120 @@ class _SourcesViewState extends State<SourcesView>
       return;
     }
     final id = lists[_tabController.index].id;
+    final programmatic = _programmaticTabChange;
+    _programmaticTabChange = false;
+    if (!programmatic && !_locateSettled) {
+      _locateSettled = true;
+    }
     if (id == viewModel.activeListId) return;
     viewModel.selectList(id);
   }
 
+  void _startListSwitch(String listId) {
+    if (_pendingListId == listId) return;
+    _pendingListId = listId;
+    final index = viewModel.lists.indexWhere((item) => item.id == listId);
+    if (index >= 0 &&
+        _tabController.index != index &&
+        !_tabController.indexIsChanging) {
+      _programmaticTabChange = true;
+      _tabController.animateTo(index);
+    }
+    viewModel.selectList(listId).whenComplete(() {
+      if (!mounted) return;
+      if (viewModel.activeListId != listId) {
+        _pendingListId = null;
+      }
+      if (!_locateSettled) _scheduleLocate();
+    });
+  }
+
+  void _scheduleLocate() {
+    if (_locateSettled || _locateScheduled) return;
+    _locateScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _locateScheduled = false;
+      _tryLocateSelected();
+    });
+  }
+
+  void _tryLocateSelected() {
+    if (!mounted || _locateSettled) return;
+
+    final current = viewModel.current;
+    if (current == null) {
+      // 列表仍在加载时再等一轮；确认找不到则保持默认位置。
+      if (viewModel.refreshing || _pendingListId != null) return;
+      _locateSettled = true;
+      return;
+    }
+
+    final targetListId = viewModel.listIdContaining(current.key);
+    if (targetListId != null && targetListId != viewModel.activeListId) {
+      _startListSwitch(targetListId);
+      return;
+    }
+    if (_pendingListId != null && viewModel.activeListId == _pendingListId) {
+      _pendingListId = null;
+    }
+
+    final index =
+        viewModel.sources.indexWhere((item) => item.key == current.key);
+    if (index < 0) {
+      if (viewModel.refreshing || _pendingListId != null) return;
+      _locateSettled = true;
+      return;
+    }
+
+    if (!_scrollController.hasClients) {
+      _retryLayoutOrGiveUp();
+      return;
+    }
+
+    final itemContext = _selectedItemKey.currentContext;
+    if (itemContext == null) {
+      final position = _scrollController.position;
+      final estimatedOffset = _listTopPadding +
+          index * _estimatedItemHeight -
+          (position.viewportDimension - _estimatedItemHeight) / 2;
+      final target = estimatedOffset.clamp(0.0, position.maxScrollExtent);
+      if ((position.pixels - target).abs() > 1) {
+        _programmaticScroll = true;
+        _scrollController.jumpTo(target);
+        _programmaticScroll = false;
+      }
+      _retryLayoutOrGiveUp();
+      return;
+    }
+
+    _programmaticScroll = true;
+    Scrollable.ensureVisible(
+      itemContext,
+      alignment: 0.5,
+      duration: const Duration(milliseconds: 280),
+      curve: Curves.easeOutCubic,
+    ).whenComplete(() {
+      _programmaticScroll = false;
+    });
+    _locateSettled = true;
+  }
+
+  void _retryLayoutOrGiveUp() {
+    _layoutAttempts += 1;
+    if (_layoutAttempts >= _maxLayoutAttempts) {
+      _locateSettled = true;
+      return;
+    }
+    _scheduleLocate();
+  }
+
   @override
   void dispose() {
+    viewModel.removeListener(_onViewModelChanged);
     _tabController
       ..removeListener(_onTabChanged)
       ..dispose();
+    _scrollController.dispose();
     super.dispose();
   }
 
@@ -99,13 +234,15 @@ class _SourcesViewState extends State<SourcesView>
       listenable: viewModel,
       builder: (context, _) {
         final currentKey = viewModel.current?.key;
+        final syncListId = _pendingListId ?? viewModel.activeListId;
         final activeIndex =
-            viewModel.lists.indexWhere((item) => item.id == viewModel.activeListId);
+            viewModel.lists.indexWhere((item) => item.id == syncListId);
         if (activeIndex >= 0 &&
             !_tabController.indexIsChanging &&
             _tabController.index != activeIndex) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (!mounted || _tabController.index == activeIndex) return;
+            _programmaticTabChange = true;
             _tabController.animateTo(activeIndex);
           });
         }
@@ -149,23 +286,36 @@ class _SourcesViewState extends State<SourcesView>
             icon: const Icon(Icons.add),
             label: const Text('添加源'),
           ),
-          body: ListView.builder(
-            padding: const EdgeInsets.fromLTRB(8, 8, 8, 88),
-            itemCount: viewModel.sources.length,
-            itemBuilder: (context, index) {
-              final source = viewModel.sources[index];
-              return _SourceTile(
-                source: source,
-                title: viewModel.displayNameOf(source),
-                unavailable: viewModel.isUnavailable(source),
-                probing: viewModel.isProbing(source),
-                latencyMs: viewModel.latencyMsOf(source),
-                selected: source.key == currentKey,
-                onTap: () => viewModel.select(source),
-                onDelete:
-                    source.custom ? () => viewModel.removeCustom(source) : null,
-              );
+          body: NotificationListener<ScrollNotification>(
+            onNotification: (notification) {
+              if (_locateSettled || _programmaticScroll) return false;
+              if (notification is ScrollStartNotification &&
+                  notification.dragDetails != null) {
+                _locateSettled = true;
+              }
+              return false;
             },
+            child: ListView.builder(
+              controller: _scrollController,
+              padding: const EdgeInsets.fromLTRB(8, 8, 8, 88),
+              itemCount: viewModel.sources.length,
+              itemBuilder: (context, index) {
+                final source = viewModel.sources[index];
+                return _SourceTile(
+                  key: source.key == currentKey ? _selectedItemKey : null,
+                  source: source,
+                  title: viewModel.displayNameOf(source),
+                  unavailable: viewModel.isUnavailable(source),
+                  probing: viewModel.isProbing(source),
+                  latencyMs: viewModel.latencyMsOf(source),
+                  selected: source.key == currentKey,
+                  onTap: () => viewModel.select(source),
+                  onDelete: source.custom
+                      ? () => viewModel.removeCustom(source)
+                      : null,
+                );
+              },
+            ),
           ),
         );
       },
@@ -175,6 +325,7 @@ class _SourcesViewState extends State<SourcesView>
 
 class _SourceTile extends StatelessWidget {
   const _SourceTile({
+    super.key,
     required this.source,
     required this.title,
     required this.unavailable,
