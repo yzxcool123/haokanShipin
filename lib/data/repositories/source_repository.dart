@@ -457,6 +457,10 @@ class SourceRepository extends ChangeNotifier {
 
   MediaSource? get _defaultHealthySource {
     final pool = _visibleInMode([..._defaultListSources, ..._custom]);
+    final namedDefault = [
+      for (final source in pool)
+        if (source.isHealthyDefault && source.isSupported) source,
+    ];
     final preferred = [
       for (final source in pool)
         if (source.isHealthyPreferred) source,
@@ -465,7 +469,9 @@ class SourceRepository extends ChangeNotifier {
       for (final source in pool)
         if (source.isHealthyMarked && source.isSupported) source,
     ];
-    return _firstUsable(preferred) ??
+    return _firstUsable(namedDefault) ??
+        namedDefault.firstOrNull ??
+        _firstUsable(preferred) ??
         preferred.firstOrNull ??
         _firstUsable(blue) ??
         blue.firstOrNull ??

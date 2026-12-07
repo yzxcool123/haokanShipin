@@ -39,6 +39,13 @@ class MediaSource {
   bool get isHealthyPreferred =>
       isHealthyMarked && isStarMarked && isSupported;
 
+  /// 健康模式的默认源：360资源。
+  bool get isHealthyDefault {
+    final normalized = name.replaceAll('\uFE0F', '');
+    if (normalized.contains('360资源')) return true;
+    return api.toLowerCase().contains('360zy.com');
+  }
+
   bool get isVisibleInHealthyMode => !isAdultMarked && !isHuangguo;
 
   factory MediaSource.fromJson(
