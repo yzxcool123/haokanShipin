@@ -18,39 +18,95 @@ class CatalogView extends StatefulWidget {
 }
 
 class _CatalogViewState extends State<CatalogView> {
-  final _controller = ScrollController();
   final _categoryScrollController = ScrollController();
   final _recommendKey = GlobalKey();
   final _categoryKeys = <String, GlobalKey>{};
+  PageController? _pageController;
   String? _centeredToken;
   bool _animateNextCenter = false;
+  bool _pageAnimating = false;
+  bool _selectionFromPage = false;
+  int? _lastSyncedIndex;
+  String? _lastSourceKey;
+  int _lastCategoryCount = -1;
 
   @override
   void initState() {
     super.initState();
+    widget.viewModel.addListener(_onViewModelChanged);
     widget.viewModel.load();
-    _controller.addListener(_onScroll);
+    _syncPageController(jump: true);
   }
 
   @override
   void didUpdateWidget(covariant CatalogView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.viewModel != widget.viewModel) {
+      oldWidget.viewModel.removeListener(_onViewModelChanged);
+      widget.viewModel.addListener(_onViewModelChanged);
       _centeredToken = null;
-    }
-  }
-
-  void _onScroll() {
-    if (_controller.position.extentAfter < 600) {
-      widget.viewModel.loadMore();
+      _lastSyncedIndex = null;
+      _lastSourceKey = null;
+      _lastCategoryCount = -1;
+      _syncPageController(jump: true);
     }
   }
 
   @override
   void dispose() {
-    _controller.dispose();
+    widget.viewModel.removeListener(_onViewModelChanged);
+    _pageController?.dispose();
     _categoryScrollController.dispose();
     super.dispose();
+  }
+
+  void _onViewModelChanged() {
+    _syncPageController(jump: false);
+  }
+
+  void _syncPageController({required bool jump}) {
+    final vm = widget.viewModel;
+    final count = vm.pageCount;
+    if (count <= 0) return;
+
+    final sourceKey = vm.source?.key;
+    final selectedIndex =
+        vm.indexOfCategory(vm.selectedCategoryId).clamp(0, count - 1);
+    final sourceChanged = sourceKey != _lastSourceKey;
+    final countChanged = count != _lastCategoryCount;
+    _lastSourceKey = sourceKey;
+    _lastCategoryCount = count;
+
+    final controller = _pageController;
+    if (controller == null || countChanged || sourceChanged) {
+      controller?.dispose();
+      _pageController = PageController(initialPage: selectedIndex);
+      _lastSyncedIndex = selectedIndex;
+      if (mounted) setState(() {});
+      return;
+    }
+
+    if (_pageAnimating || _selectionFromPage) {
+      _lastSyncedIndex = selectedIndex;
+      return;
+    }
+    if (_lastSyncedIndex == selectedIndex) return;
+    if (controller.hasClients) {
+      final current = controller.page?.round() ?? controller.initialPage;
+      if (current == selectedIndex) {
+        _lastSyncedIndex = selectedIndex;
+        return;
+      }
+    }
+
+    // 切源 / 无效分类回退等外部变更：无动画对齐到选中页。
+    _lastSyncedIndex = selectedIndex;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _pageController != controller) return;
+      if (controller.hasClients) {
+        controller.jumpToPage(selectedIndex);
+      }
+    });
   }
 
   GlobalKey _keyFor(String? categoryId) {
@@ -90,12 +146,49 @@ class _CatalogViewState extends State<CatalogView> {
     );
   }
 
-  void _onSelectCategory(String? id) {
-    if (widget.viewModel.selectedCategoryId == id) {
+  Future<void> _onSelectCategory(String? id) async {
+    final vm = widget.viewModel;
+    if (vm.selectedCategoryId == id) {
       _centerSelected(id, animate: true);
       return;
     }
     _animateNextCenter = true;
+    final index = vm.indexOfCategory(id);
+    final controller = _pageController;
+    if (controller != null && controller.hasClients) {
+      _pageAnimating = true;
+      _lastSyncedIndex = index;
+      vm.highlightCategory(id);
+      await controller.animateToPage(
+        index,
+        duration: const Duration(milliseconds: 280),
+        curve: Curves.easeOutCubic,
+      );
+      if (!mounted) return;
+      _pageAnimating = false;
+    }
+    await vm.selectCategory(id);
+  }
+
+  void _onPageChanged(int index) {
+    final vm = widget.viewModel;
+    final id = vm.categoryIdAt(index);
+    _lastSyncedIndex = index;
+    if (vm.selectedCategoryId == id) return;
+    _animateNextCenter = true;
+    // 滑动过程只高亮 tab，等 ScrollEnd 再加载，避免快滑连发请求。
+    _selectionFromPage = true;
+    vm.highlightCategory(id);
+    _selectionFromPage = false;
+  }
+
+  void _onPageScrollEnd() {
+    final controller = _pageController;
+    if (controller == null || !controller.hasClients) return;
+    final page = controller.page;
+    if (page == null) return;
+    if ((page - page.round()).abs() > 0.01) return;
+    final id = widget.viewModel.categoryIdAt(page.round());
     widget.viewModel.selectCategory(id);
   }
 
@@ -155,7 +248,7 @@ class _CatalogViewState extends State<CatalogView> {
                 children: [
                   SizedBox(
                     height: 2,
-                    child: (vm.refreshing && vm.items.isNotEmpty)
+                    child: vm.refreshing
                         ? const LinearProgressIndicator(minHeight: 2)
                         : null,
                   ),
@@ -165,10 +258,53 @@ class _CatalogViewState extends State<CatalogView> {
             },
           ),
           Expanded(
-            child: _CatalogPane(
-              viewModel: vm,
-              controller: _controller,
-              onOpen: _openDetail,
+            child: ListenableBuilder(
+              listenable: vm,
+              builder: (context, _) {
+                if (vm.bootstrapping && vm.categories.isEmpty) {
+                  return const LoadingView();
+                }
+                if (vm.bootstrapError != null &&
+                    vm.categories.isEmpty &&
+                    vm.paneOf(null).items.isEmpty) {
+                  return ErrorView(
+                    message: vm.bootstrapError!,
+                    onRetry: vm.load,
+                  );
+                }
+                final controller = _pageController;
+                if (controller == null) {
+                  return const LoadingView();
+                }
+                return NotificationListener<ScrollNotification>(
+                  onNotification: (notification) {
+                    if (notification.depth == 0 &&
+                        notification is ScrollEndNotification) {
+                      _onPageScrollEnd();
+                    }
+                    return false;
+                  },
+                  child: PageView.custom(
+                    controller: controller,
+                    allowImplicitScrolling: true,
+                    padEnds: false,
+                    onPageChanged: _onPageChanged,
+                    childrenDelegate: SliverChildBuilderDelegate(
+                      (context, index) {
+                        final categoryId = vm.categoryIdAt(index);
+                        return _CatalogPane(
+                          key: ValueKey('pane_${categoryId ?? 'recommend'}'),
+                          viewModel: vm,
+                          categoryId: categoryId,
+                          onOpen: _openDetail,
+                        );
+                      },
+                      childCount: vm.pageCount,
+                      addAutomaticKeepAlives: false,
+                    ),
+                  ),
+                );
+              },
             ),
           ),
         ],
@@ -207,13 +343,14 @@ class _CatalogViewState extends State<CatalogView> {
 
 class _CatalogPane extends StatefulWidget {
   const _CatalogPane({
+    super.key,
     required this.viewModel,
-    required this.controller,
+    required this.categoryId,
     required this.onOpen,
   });
 
   final CatalogViewModel viewModel;
-  final ScrollController controller;
+  final String? categoryId;
   final void Function(VodItem item) onOpen;
 
   @override
@@ -229,16 +366,17 @@ class _CatalogPaneState extends State<_CatalogPane> {
   @override
   void initState() {
     super.initState();
-    _copy(widget.viewModel);
+    _copy(widget.viewModel.paneOf(widget.categoryId));
     widget.viewModel.addListener(_onChanged);
   }
 
   @override
   void didUpdateWidget(covariant _CatalogPane oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.viewModel != widget.viewModel) {
+    if (oldWidget.viewModel != widget.viewModel ||
+        oldWidget.categoryId != widget.categoryId) {
       oldWidget.viewModel.removeListener(_onChanged);
-      _copy(widget.viewModel);
+      _copy(widget.viewModel.paneOf(widget.categoryId));
       widget.viewModel.addListener(_onChanged);
     }
   }
@@ -250,21 +388,33 @@ class _CatalogPaneState extends State<_CatalogPane> {
   }
 
   void _onChanged() {
-    final vm = widget.viewModel;
-    if (identical(_items, vm.items) &&
-        _loading == vm.loading &&
-        _loadingMore == vm.loadingMore &&
-        _error == vm.error) {
+    final pane = widget.viewModel.paneOf(widget.categoryId);
+    if (identical(_items, pane.items) &&
+        _loading == pane.loading &&
+        _loadingMore == pane.loadingMore &&
+        _error == pane.error) {
       return;
     }
-    setState(() => _copy(vm));
+    setState(() => _copy(pane));
   }
 
-  void _copy(CatalogViewModel vm) {
-    _items = vm.items;
-    _loading = vm.loading;
-    _loadingMore = vm.loadingMore;
-    _error = vm.error;
+  void _copy(CategoryPaneState pane) {
+    _items = pane.items;
+    _loading = pane.loading;
+    _loadingMore = pane.loadingMore;
+    _error = pane.error;
+  }
+
+  bool _onScrollNotification(ScrollNotification notification) {
+    if (notification.depth != 0) return false;
+    if (notification is ScrollUpdateNotification ||
+        notification is OverscrollNotification) {
+      final metrics = notification.metrics;
+      if (metrics.extentAfter < 600) {
+        widget.viewModel.loadMore(widget.categoryId);
+      }
+    }
+    return false;
   }
 
   @override
@@ -273,40 +423,48 @@ class _CatalogPaneState extends State<_CatalogPane> {
       return const LoadingView();
     }
     if (_error != null && _items.isEmpty) {
-      return ErrorView(message: _error!, onRetry: widget.viewModel.load);
+      return ErrorView(
+        message: _error!,
+        onRetry: () => widget.viewModel.refreshCategory(widget.categoryId),
+      );
     }
     if (_items.isEmpty) {
       return const EmptyView(message: '当前源没有列表数据');
     }
     final cacheWidth = CoverImage.cacheWidthForGrid(context);
-    return RefreshIndicator(
-      onRefresh: widget.viewModel.load,
-      child: GridView.builder(
-        controller: widget.controller,
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
-        addAutomaticKeepAlives: false,
-        addSemanticIndexes: false,
-        cacheExtent: 400,
-        gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-          crossAxisCount: 3,
-          mainAxisSpacing: 12,
-          crossAxisSpacing: 10,
-          childAspectRatio: 0.58,
+    return NotificationListener<ScrollNotification>(
+      onNotification: _onScrollNotification,
+      child: RefreshIndicator(
+        onRefresh: () => widget.viewModel.refreshCategory(widget.categoryId),
+        child: GridView.builder(
+          key: PageStorageKey<String>(
+            'catalog_grid_${widget.viewModel.source?.key ?? ''}_${widget.categoryId ?? 'recommend'}',
+          ),
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 24),
+          addAutomaticKeepAlives: false,
+          addSemanticIndexes: false,
+          cacheExtent: 400,
+          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+            crossAxisCount: 3,
+            mainAxisSpacing: 12,
+            crossAxisSpacing: 10,
+            childAspectRatio: 0.58,
+          ),
+          itemCount: _items.length + (_loadingMore ? 1 : 0),
+          itemBuilder: (context, index) {
+            if (index >= _items.length) {
+              return const Center(child: CircularProgressIndicator());
+            }
+            final item = _items[index];
+            return VodCard(
+              key: ValueKey('${item.sourceKey}_${item.id}'),
+              item: item,
+              cacheWidth: cacheWidth,
+              heroScope: 'catalog',
+              onTap: () => widget.onOpen(item),
+            );
+          },
         ),
-        itemCount: _items.length + (_loadingMore ? 1 : 0),
-        itemBuilder: (context, index) {
-          if (index >= _items.length) {
-            return const Center(child: CircularProgressIndicator());
-          }
-          final item = _items[index];
-          return VodCard(
-            key: ValueKey('${item.sourceKey}_${item.id}'),
-            item: item,
-            cacheWidth: cacheWidth,
-            heroScope: 'catalog',
-            onTap: () => widget.onOpen(item),
-          );
-        },
       ),
     );
   }
