@@ -257,7 +257,24 @@ class _SourcesViewState extends State<SourcesView>
         }
         return Scaffold(
           appBar: AppBar(
-            title: const Text('数据源'),
+            title: const Row(
+              children: [
+                Text('数据源'),
+                SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    '部分链接可能需挂🪜访问',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w400,
+                      color: Colors.white54,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
             bottom: TabBar(
               controller: _tabController,
               isScrollable: true,

@@ -4,7 +4,9 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
-/// 给所有 dart:io HttpClient 接上自定义解析，避免系统 DNS 把域名指到无效地址。
+/// 给所有 dart:io HttpClient 接上连接工厂：
+/// - 普通域名走系统 DNS（便于 Clash VPN / fake-ip 按域名分流）
+/// - 仅污染域名走 DoH，避免被错误解析
 class DohHttpOverrides extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) {
@@ -14,7 +16,7 @@ class DohHttpOverrides extends HttpOverrides {
   }
 }
 
-/// 用国内可访问的 DoH 解析被污染的域名，并在多次请求间轮换 IP。
+/// 用国内可访问的 DoH 解析被污染的域名；其余流量交给系统解析。
 class DohResolver {
   DohResolver() : _client = _createBootstrapClient();
 
@@ -50,8 +52,9 @@ class DohResolver {
     final client = HttpClient();
     client.connectionTimeout = const Duration(seconds: 6);
     client.idleTimeout = const Duration(seconds: 10);
+    // DoH 引导请求自身必须直连固定 IP，不能再走系统 DNS / 代理递归。
     client.connectionFactory = (uri, _, __) {
-      return instance._connectHost(uri, allowSystemDns: false);
+      return instance._connectResolved(uri, forceDoh: true);
     };
     return client;
   }
@@ -62,16 +65,49 @@ class DohResolver {
     int? proxyPort,
   ) {
     final host = uri.host;
+    if (host.isEmpty) {
+      return Future.error(SocketException('缺少主机名：$uri'));
+    }
+
+    // 系统 HTTP 代理（若有）对普通域名生效；污染域名仍直连 + DoH。
     final bypassProxy = shouldUseDoh(host) || _pinnedHosts.containsKey(host);
     if (proxyHost != null && proxyPort != null && !bypassProxy) {
       return Socket.startConnect(proxyHost, proxyPort);
     }
-    return _connectHost(uri, allowSystemDns: true);
+
+    // 污染域名：DoH 解析后按 IP 连接（带 SNI）。
+    if (shouldUseDoh(host) || _pinnedHosts.containsKey(host)) {
+      return _connectResolved(uri, forceDoh: true);
+    }
+
+    // 普通域名：把主机名交给系统解析，便于 Clash TUN / fake-ip 拦截。
+    return _connectViaSystemDns(uri);
   }
 
-  Future<ConnectionTask<Socket>> _connectHost(
+  /// 用主机名字符串连接，触发系统 getaddrinfo（可被 VPN DNS 劫持）。
+  Future<ConnectionTask<Socket>> _connectViaSystemDns(Uri uri) async {
+    final host = uri.host;
+    final port = _portOf(uri);
+    if (kDebugMode) {
+      debugPrint('系统DNS连接 $host:$port');
+    }
+    if (!uri.isScheme('https')) {
+      return Socket.startConnect(host, port);
+    }
+    final rawTask = await Socket.startConnect(host, port);
+    final tlsFuture = rawTask.socket.then((raw) {
+      return SecureSocket.secure(
+        raw,
+        host: host,
+        supportedProtocols: const ['http/1.1'],
+      );
+    });
+    return ConnectionTask.fromSocket<Socket>(tlsFuture, rawTask.cancel);
+  }
+
+  Future<ConnectionTask<Socket>> _connectResolved(
     Uri uri, {
-    required bool allowSystemDns,
+    required bool forceDoh,
   }) async {
     final host = uri.host;
     if (host.isEmpty) {
@@ -83,7 +119,7 @@ class DohResolver {
       return _startSocket(literal, uri, sni: host);
     }
 
-    final ips = await _resolve(host, allowSystemDns: allowSystemDns);
+    final ips = await _resolve(host, forceDoh: forceDoh);
     if (ips.isEmpty) {
       throw SocketException('无法解析 $host');
     }
@@ -150,7 +186,7 @@ class DohResolver {
 
   Future<List<InternetAddress>> _resolve(
     String host, {
-    required bool allowSystemDns,
+    required bool forceDoh,
   }) async {
     final pinned = _pinnedHosts[host];
     if (pinned != null) {
@@ -158,11 +194,8 @@ class DohResolver {
         for (final item in pinned) InternetAddress(item),
       ];
     }
-    final mustUseDoh = shouldUseDoh(host) || await isSystemLookupPoisoned(host);
-    if (mustUseDoh) {
-      return lookup(host);
-    }
-    if (!allowSystemDns) {
+    // 只有明确需要 DoH 的域名才绕过系统 DNS，避免破坏 Clash 规则分流。
+    if (forceDoh || shouldUseDoh(host)) {
       return lookup(host);
     }
     return InternetAddress.lookup(host);
@@ -173,7 +206,7 @@ class DohResolver {
     Uri uri, {
     required String sni,
   }) async {
-    final port = uri.port == 0 ? (uri.isScheme('https') ? 443 : 80) : uri.port;
+    final port = _portOf(uri);
     if (!uri.isScheme('https')) {
       return Socket.startConnect(host, port);
     }
@@ -188,14 +221,9 @@ class DohResolver {
     return ConnectionTask.fromSocket<Socket>(tlsFuture, rawTask.cancel);
   }
 
-  Future<bool> isSystemLookupPoisoned(String host) async {
-    try {
-      final addresses = await InternetAddress.lookup(host);
-      if (addresses.isEmpty) return true;
-      return addresses.every(isPoisonedAddress);
-    } catch (_) {
-      return true;
-    }
+  static int _portOf(Uri uri) {
+    if (uri.port != 0) return uri.port;
+    return uri.isScheme('https') ? 443 : 80;
   }
 
   static bool isPoisonedAddress(InternetAddress address) {
