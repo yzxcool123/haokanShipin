@@ -161,6 +161,14 @@ packages:
       url: "https://pub.flutter-io.cn"
     source: hosted
     version: "2.2.2"
+  dlna_dart:
+    dependency: "direct main"
+    description:
+      name: dlna_dart
+      sha256: "1d182adae1f4ccc666ee6838aa83a123cf5662da70d623cbe2c529355ded82e1"
+      url: "https://pub.flutter-io.cn"
+    source: hosted
+    version: "0.1.4"
   extended_image:
     dependency: "direct main"
     description:

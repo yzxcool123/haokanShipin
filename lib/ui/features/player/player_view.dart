@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:dlna_dart/dlna.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
@@ -9,10 +10,12 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import '../../../data/repositories/catalog_repository.dart';
 import '../../../data/repositories/history_repository.dart';
 import '../../../data/repositories/offline_cache_repository.dart';
+import '../../../data/services/dlna_cast_session.dart';
 import '../../../data/services/play_url_kind.dart';
 import '../../../domain/models/offline_cache_item.dart';
 import '../../../domain/models/playable.dart';
 import '../../core/widgets/cache_status_button.dart';
+import 'cast_device_sheet.dart';
 
 class PlayerView extends StatefulWidget {
   const PlayerView({
@@ -70,8 +73,18 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
   DateTime? _hintAt;
   Timer? _hideTimer;
   Timer? _historyTimer;
+  DlnaCastSession? _castSession;
+  bool _castConnecting = false;
 
   bool get _canSwitch => _episodes.length > 1;
+
+  bool get _isCasting => _castSession != null;
+
+  bool get _isEffectivelyPlaying {
+    final cast = _castSession;
+    if (cast != null) return cast.playing;
+    return _controller?.value.isPlaying ?? false;
+  }
 
   VideoPlayerController? get _controller =>
       _slotForIndex(_currentIndex)?.controller;
@@ -296,7 +309,7 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
         await controller.dispose();
         return;
       }
-      final shouldPlay = autoplay && index == _currentIndex;
+      final shouldPlay = autoplay && index == _currentIndex && !_isCasting;
       if (shouldPlay) {
         await controller.setVolume(1);
         await controller.play();
@@ -304,6 +317,9 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
       } else {
         await controller.setVolume(0);
         await controller.pause();
+        if (_isCasting && index == _currentIndex) {
+          controller.addListener(_onVideoUpdated);
+        }
       }
       if (!mounted || slot.generation != gen) {
         await controller.dispose();
@@ -425,11 +441,16 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
     if (prepared != null && prepared.isReady) {
       final controller = prepared.controller!;
       controller.addListener(_onVideoUpdated);
-      await controller.setVolume(1);
       if (_speed != controller.value.playbackSpeed) {
         await controller.setPlaybackSpeed(_speed);
       }
-      await controller.play();
+      if (_isCasting) {
+        await controller.setVolume(0);
+        await controller.pause();
+      } else {
+        await controller.setVolume(1);
+        await controller.play();
+      }
       if (!mounted || seq != _switchSeq) return;
       if (prepared.playable != null) {
         _playable = prepared.playable!;
@@ -438,11 +459,19 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
       _saveHistory();
       _startHistoryTimer();
       _scheduleHide();
+      if (_isCasting) {
+        unawaited(_castCurrentPlayable(startAt: Duration.zero));
+      }
     } else {
       if (mounted) setState(() {});
       final slot = prepared ?? _slotToRecycle();
       await _loadSlot(slot, index, autoplay: true);
       if (!mounted || seq != _switchSeq) return;
+      if (_isCasting) {
+        // 新集已加载到本地 slot；投屏时暂停本地并推给电视。
+        await _controller?.pause();
+        unawaited(_castCurrentPlayable(startAt: Duration.zero));
+      }
     }
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -525,11 +554,10 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
 
   void _scheduleHide() {
     _hideTimer?.cancel();
-    final playing = _controller?.value.isPlaying ?? false;
-    if (!playing || _dragging) return;
+    if (!_isEffectivelyPlaying || _dragging) return;
     _hideTimer = Timer(_hideAfter, () {
       if (!mounted || _dragging) return;
-      if (_controller?.value.isPlaying ?? false) {
+      if (_isEffectivelyPlaying) {
         setState(() => _panelVisible = false);
       }
     });
@@ -552,6 +580,25 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
   }
 
   Future<void> _togglePlay() async {
+    final cast = _castSession;
+    if (cast != null) {
+      try {
+        await cast.togglePlay();
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('投屏控制失败：$e')),
+        );
+      }
+      if (!mounted) return;
+      if (cast.playing) {
+        _showPanel();
+      } else {
+        _hideTimer?.cancel();
+        _showPanel(restartTimer: false);
+      }
+      return;
+    }
     final controller = _controller;
     if (controller == null || !controller.value.isInitialized) return;
     if (controller.value.isPlaying) {
@@ -570,6 +617,19 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
   }
 
   Future<void> _seekRelative(Duration delta) async {
+    final cast = _castSession;
+    if (cast != null) {
+      try {
+        await cast.seekRelative(delta);
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('投屏进度调节失败：$e')),
+        );
+      }
+      _showPanel();
+      return;
+    }
     final controller = _controller;
     if (controller == null || !controller.value.isInitialized) return;
     final duration = controller.value.duration;
@@ -581,6 +641,11 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
   }
 
   Future<void> _seekTo(Duration position) async {
+    final cast = _castSession;
+    if (cast != null) {
+      await cast.seek(position);
+      return;
+    }
     final controller = _controller;
     if (controller == null || !controller.value.isInitialized) return;
     await controller.seekTo(position);
@@ -740,9 +805,10 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
   void _saveHistory() {
     final playable = _playable;
     if (!playable.canTrackHistory) return;
+    final cast = _castSession;
     final value = _controller?.value;
-    final position = value?.position ?? Duration.zero;
-    final duration = value?.duration ?? Duration.zero;
+    final position = cast?.position ?? value?.position ?? Duration.zero;
+    final duration = cast?.duration ?? value?.duration ?? Duration.zero;
     widget.historyRepository.savePlayable(
       playable,
       position: position,
@@ -765,6 +831,13 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     _hideTimer?.cancel();
     _historyTimer?.cancel();
+    final cast = _castSession;
+    _castSession = null;
+    if (cast != null) {
+      cast.removeListener(_onCastSessionUpdated);
+      unawaited(cast.stopCast());
+      cast.dispose();
+    }
     _saveHistory();
     WakelockPlus.disable();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
@@ -803,10 +876,11 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
                   ignoring: _error != null,
                   child: GestureDetector(
                     behavior: HitTestBehavior.translucent,
-                    onTap: _controller == null || _error != null
+                    onTap: (_controller == null && !_isCasting) || _error != null
                         ? null
                         : _onTapVideo,
-                    onDoubleTap: _controller == null || _error != null
+                    onDoubleTap:
+                        (_controller == null && !_isCasting) || _error != null
                         ? null
                         : _togglePlay,
                   ),
@@ -911,6 +985,137 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
 
   bool get _alreadyLocal => _playable.isLocal;
 
+  void _onCastSessionUpdated() {
+    if (!mounted) return;
+    setState(() {});
+    if (_castSession?.playing == true && _panelVisible && !_dragging) {
+      _scheduleHide();
+    }
+  }
+
+  Future<void> _onCastPressed() async {
+    if (_castConnecting) return;
+    if (_isCasting) {
+      await _stopCast(resumeLocal: true);
+      return;
+    }
+    final reason = dlnaCastUnsupportedReason(_playable);
+    if (reason != null) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(dlnaCastUnsupportedMessage(reason))),
+      );
+      return;
+    }
+    _hideTimer?.cancel();
+    final device = await showDlnaDeviceSheet(context);
+    if (!mounted || device == null) {
+      _scheduleHide();
+      return;
+    }
+    await _startCast(device);
+  }
+
+  Future<void> _startCast(DLNADevice device) async {
+    setState(() => _castConnecting = true);
+    final session = DlnaCastSession(device);
+    session.addListener(_onCastSessionUpdated);
+    final localPos = _controller?.value.position ?? Duration.zero;
+    try {
+      await _controller?.pause();
+      await session.push(_playable, startAt: localPos);
+      if (!mounted) {
+        await session.stopCast();
+        session.dispose();
+        return;
+      }
+      _castSession = session;
+      _panelVisible = true;
+      if (session.lastPushHadHeaders) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              '已开始投屏。若电视黑屏，可能是片源带了鉴权头，第一期暂不支持手机代理',
+            ),
+            duration: Duration(seconds: 4),
+          ),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已投屏到 ${session.deviceName}')),
+        );
+      }
+      _showPanel();
+    } catch (e) {
+      session.removeListener(_onCastSessionUpdated);
+      session.dispose();
+      if (!mounted) return;
+      final message = e is DlnaCastUnsupported
+          ? e.message
+          : '投屏失败：$e';
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+      _scheduleHide();
+    } finally {
+      if (mounted) setState(() => _castConnecting = false);
+    }
+  }
+
+  Future<void> _castCurrentPlayable({Duration? startAt}) async {
+    final session = _castSession;
+    if (session == null) return;
+    final reason = dlnaCastUnsupportedReason(_playable);
+    if (reason != null) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '新一集${dlnaCastUnsupportedMessage(reason)}，已退出投屏',
+          ),
+        ),
+      );
+      await _stopCast(resumeLocal: true);
+      return;
+    }
+    final pos = startAt ?? Duration.zero;
+    try {
+      await _controller?.pause();
+      await session.push(_playable, startAt: pos);
+      if (!mounted) return;
+      _showPanel();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('切换投屏失败：$e')),
+      );
+    }
+  }
+
+  Future<void> _stopCast({required bool resumeLocal}) async {
+    final session = _castSession;
+    if (session == null) return;
+    session.removeListener(_onCastSessionUpdated);
+    _castSession = null;
+    Duration last = Duration.zero;
+    try {
+      last = await session.stopCast();
+    } catch (_) {}
+    session.dispose();
+    if (!mounted) return;
+    setState(() {});
+    if (resumeLocal) {
+      final controller = _controller;
+      if (controller != null && controller.value.isInitialized) {
+        try {
+          if (last > const Duration(seconds: 1)) {
+            await controller.seekTo(last);
+          }
+          await controller.play();
+        } catch (_) {}
+      }
+      _showPanel();
+    }
+  }
+
   Future<void> _cacheCurrent() async {
     try {
       await widget.offlineCacheRepository.cachePlayable(_playable);
@@ -981,12 +1186,17 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
   Widget _buildPanel() {
     final landscape =
         MediaQuery.orientationOf(context) == Orientation.landscape;
+    final cast = _castSession;
     final controller = _controller;
-    final ready = controller != null && controller.value.isInitialized;
-    final value = ready ? controller.value : null;
-    final duration = value?.duration ?? Duration.zero;
-    final position = _dragPosition ?? value?.position ?? Duration.zero;
-    final playing = value?.isPlaying ?? false;
+    final localReady = controller != null && controller.value.isInitialized;
+    final ready = cast != null || localReady;
+    final value = localReady ? controller.value : null;
+    final duration = cast?.duration ?? value?.duration ?? Duration.zero;
+    final position = _dragPosition ??
+        cast?.position ??
+        value?.position ??
+        Duration.zero;
+    final playing = cast?.playing ?? value?.isPlaying ?? false;
     final title = _playable.title.isEmpty ? '播放' : _playable.title;
     final maxMs = duration.inMilliseconds.toDouble();
     final posMs =
@@ -1067,6 +1277,25 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
                         ),
                       ),
                     ],
+                    IconButton(
+                      tooltip: _isCasting ? '退出投屏' : '投屏',
+                      onPressed: _castConnecting ? null : _onCastPressed,
+                      icon: _castConnecting
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : Icon(
+                              _isCasting
+                                  ? Icons.cast_connected_rounded
+                                  : Icons.cast_rounded,
+                              color: _isCasting ? _accent : Colors.white,
+                            ),
+                    ),
                     if (_playable.canTrackHistory)
                       CacheStatusButton(
                         item: _alreadyLocal
@@ -1093,6 +1322,27 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
               ),
             ),
           ),
+          if (_isCasting)
+            Positioned(
+              top: 48,
+              left: 16,
+              right: 16,
+              child: _absorbVerticalSwipe(
+                IgnorePointer(
+                  child: Text(
+                    '正在投屏到 ${_castSession!.deviceName}',
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: Colors.white70,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ),
+            ),
           if (ready)
             Center(
               child: _absorbVerticalSwipe(
@@ -1260,6 +1510,18 @@ class _PlayerViewState extends State<PlayerView> with WidgetsBindingObserver {
   }
 
   Widget _buildSpeedButton() {
+    if (_isCasting) {
+      return const TextButton(
+        onPressed: null,
+        child: Text(
+          '投屏中',
+          style: TextStyle(
+            color: _accent,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      );
+    }
     return TextButton(
       onPressed: _showSpeedPicker,
       child: Text(

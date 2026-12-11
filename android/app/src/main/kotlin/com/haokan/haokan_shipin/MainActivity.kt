@@ -1,6 +1,8 @@
 package com.haokan.haokan_shipin
 
 import android.app.usage.StorageStatsManager
+import android.content.Context
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.StatFs
 import android.os.storage.StorageManager
@@ -12,8 +14,10 @@ import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
     private val storageChannel = "haokan_shipin/device_storage"
+    private val multicastChannel = "haokan_shipin/dlna_multicast"
     private val storageExecutor = Executors.newSingleThreadExecutor()
     private val downloadKeepAliveChannel = DownloadKeepAliveChannel(this)
+    private var multicastLock: WifiManager.MulticastLock? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -38,7 +42,60 @@ class MainActivity : FlutterActivity() {
                     result.notImplemented()
                 }
             }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, multicastChannel)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "acquire" -> {
+                        try {
+                            acquireMulticastLock()
+                            result.success(null)
+                        } catch (error: Exception) {
+                            result.error(
+                                "multicast_acquire_failed",
+                                error.message ?: "无法获取组播锁",
+                                null,
+                            )
+                        }
+                    }
+                    "release" -> {
+                        try {
+                            releaseMulticastLock()
+                            result.success(null)
+                        } catch (error: Exception) {
+                            result.error(
+                                "multicast_release_failed",
+                                error.message ?: "无法释放组播锁",
+                                null,
+                            )
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
         downloadKeepAliveChannel.register(flutterEngine)
+    }
+
+    private fun acquireMulticastLock() {
+        val existing = multicastLock
+        if (existing != null) {
+            if (!existing.isHeld) existing.acquire()
+            return
+        }
+        val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+        val lock = wifi.createMulticastLock("haokan_dlna").apply {
+            setReferenceCounted(true)
+            acquire()
+        }
+        multicastLock = lock
+    }
+
+    private fun releaseMulticastLock() {
+        val lock = multicastLock ?: return
+        try {
+            if (lock.isHeld) lock.release()
+        } finally {
+            multicastLock = null
+        }
     }
 
     override fun onRequestPermissionsResult(
