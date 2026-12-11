@@ -4,8 +4,10 @@ import 'package:go_router/go_router.dart';
 import 'data/repositories/catalog_repository.dart';
 import 'data/repositories/favorite_repository.dart';
 import 'data/repositories/history_repository.dart';
+import 'data/repositories/live_repository.dart';
 import 'data/repositories/offline_cache_repository.dart';
 import 'data/repositories/source_repository.dart';
+import 'domain/models/live_channel.dart';
 import 'domain/models/playable.dart';
 import 'ui/app_shell.dart';
 import 'ui/core/app_theme.dart';
@@ -13,6 +15,9 @@ import 'ui/core/widgets/cover_hero.dart';
 import 'ui/features/catalog/catalog_view.dart';
 import 'ui/features/catalog/catalog_view_model.dart';
 import 'ui/features/detail/detail_view.dart';
+import 'ui/features/live/live_player_view.dart';
+import 'ui/features/live/live_view.dart';
+import 'ui/features/live/live_view_model.dart';
 import 'ui/features/player/player_view.dart';
 import 'ui/features/profile/about_view.dart';
 import 'ui/features/profile/downloads_view.dart';
@@ -60,8 +65,10 @@ class _HaoKanShiPinAppState extends State<HaoKanShiPinApp> {
   late final HistoryRepository _historyRepository;
   late final FavoriteRepository _favoriteRepository;
   late final OfflineCacheRepository _offlineCacheRepository;
+  late final LiveRepository _liveRepository;
   late final CatalogViewModel _catalogViewModel;
   late final SearchViewModel _searchViewModel;
+  late final LiveViewModel _liveViewModel;
   late final SourcesViewModel _sourcesViewModel;
   late final ProfileViewModel _profileViewModel;
   late final GoRouter _router;
@@ -86,6 +93,7 @@ class _HaoKanShiPinAppState extends State<HaoKanShiPinApp> {
       sourceRepository: widget.sourceRepository,
       catalogRepository: _catalogRepository,
     );
+    _liveRepository = LiveRepository(prefs: widget.prefs);
     _catalogViewModel = CatalogViewModel(
       catalogRepository: _catalogRepository,
       sourceRepository: widget.sourceRepository,
@@ -94,6 +102,7 @@ class _HaoKanShiPinAppState extends State<HaoKanShiPinApp> {
       catalogRepository: _catalogRepository,
       prefs: widget.prefs,
     );
+    _liveViewModel = LiveViewModel(repository: _liveRepository);
     _sourcesViewModel =
         SourcesViewModel(sourceRepository: widget.sourceRepository);
     _profileViewModel = ProfileViewModel(
@@ -126,6 +135,15 @@ class _HaoKanShiPinAppState extends State<HaoKanShiPinApp> {
             StatefulShellBranch(
               routes: [
                 GoRoute(
+                  path: '/live',
+                  builder: (context, state) =>
+                      LiveView(viewModel: _liveViewModel),
+                ),
+              ],
+            ),
+            StatefulShellBranch(
+              routes: [
+                GoRoute(
                   path: '/search',
                   builder: (context, state) =>
                       SearchView(viewModel: _searchViewModel),
@@ -142,6 +160,26 @@ class _HaoKanShiPinAppState extends State<HaoKanShiPinApp> {
               ],
             ),
           ],
+        ),
+        GoRoute(
+          path: '/live/player',
+          builder: (context, state) {
+            final extra = state.extra;
+            final args = extra is LivePlayerArgs
+                ? extra
+                : (extra is String
+                    ? LivePlayerArgs(channelId: extra)
+                    : null);
+            if (args == null) {
+              return const Scaffold(
+                body: Center(child: Text('没有可播放的直播频道')),
+              );
+            }
+            return LivePlayerView(
+              repository: _liveRepository,
+              args: args,
+            );
+          },
         ),
         GoRoute(
           path: '/sources',
@@ -221,11 +259,13 @@ class _HaoKanShiPinAppState extends State<HaoKanShiPinApp> {
   void dispose() {
     _catalogViewModel.dispose();
     _searchViewModel.dispose();
+    _liveViewModel.dispose();
     _sourcesViewModel.dispose();
     _profileViewModel.dispose();
     _historyRepository.dispose();
     _favoriteRepository.dispose();
     _offlineCacheRepository.dispose();
+    _liveRepository.dispose();
     _router.dispose();
     super.dispose();
   }
