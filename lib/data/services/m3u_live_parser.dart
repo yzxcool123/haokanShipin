@@ -26,7 +26,10 @@ class M3uLiveParser {
       final url = line;
       final group = pending.group.isEmpty ? '未分组' : pending.group;
       final name = pending.name.isEmpty ? '未命名频道' : pending.name;
-      final id = channelIdFor(group: group, name: name);
+      // 优先用 tvg-id 归并多线路（m3u-auto 等同台同 id）；否则回退到 分组|名称。
+      final id = pending.tvgId.isNotEmpty
+          ? 'tvg:${pending.tvgId}'
+          : channelIdFor(group: group, name: name);
 
       final existing = byId[id];
       if (existing == null) {
@@ -82,6 +85,7 @@ class M3uLiveParser {
       name: name,
       group: _attr(meta, 'group-title'),
       logo: _attr(meta, 'tvg-logo'),
+      tvgId: _attr(meta, 'tvg-id'),
       urls: [],
     );
   }
@@ -100,11 +104,13 @@ class _Draft {
     required this.group,
     required this.logo,
     required this.urls,
+    this.tvgId = '',
   });
 
   final String id;
   final String name;
   final String group;
+  final String tvgId;
   String logo;
   final List<String> urls;
 }

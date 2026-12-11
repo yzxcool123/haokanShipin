@@ -37,9 +37,14 @@ class _LiveViewState extends State<LiveView> {
 
   Future<void> _openChannel(LiveChannel channel) async {
     FocusScope.of(context).unfocus();
+    final initialLine =
+        widget.viewModel.repository.bestLineIndex(channel.id);
     await context.push(
       '/live/player',
-      extra: LivePlayerArgs(channelId: channel.id),
+      extra: LivePlayerArgs(
+        channelId: channel.id,
+        initialLine: initialLine,
+      ),
     );
   }
 
@@ -62,6 +67,11 @@ class _LiveViewState extends State<LiveView> {
                     liveRed: _liveRed,
                     channelCount: vm.channelCount,
                     favoriteCount: vm.favoriteCount,
+                    availableCount: vm.availableCount,
+                    unavailableCount: vm.unavailableCount,
+                    probing: vm.probing,
+                    probeDone: vm.probeDone,
+                    probeTotal: vm.probeTotal,
                     refreshing: vm.refreshing,
                     onRefresh: () async {
                       final messenger = ScaffoldMessenger.of(context);
@@ -73,7 +83,7 @@ class _LiveViewState extends State<LiveView> {
                       } else {
                         messenger.showSnackBar(
                           SnackBar(
-                            content: Text('已更新，共 ${vm.channelCount} 个频道'),
+                            content: Text('已更新，共 ${vm.channelCount} 个频道，正在检测可用性'),
                           ),
                         );
                       }
@@ -199,6 +209,7 @@ class _LiveViewState extends State<LiveView> {
               _ChannelTile(
                 channel: channel,
                 favorite: vm.isFavorite(channel),
+                unavailable: vm.isUnavailable(channel),
                 accent: _accent,
                 onTap: () => _openChannel(channel),
                 onToggleFavorite: () async {
@@ -227,6 +238,11 @@ class _Header extends StatelessWidget {
     required this.liveRed,
     required this.channelCount,
     required this.favoriteCount,
+    required this.availableCount,
+    required this.unavailableCount,
+    required this.probing,
+    required this.probeDone,
+    required this.probeTotal,
     required this.refreshing,
     required this.onRefresh,
   });
@@ -235,8 +251,24 @@ class _Header extends StatelessWidget {
   final Color liveRed;
   final int channelCount;
   final int favoriteCount;
+  final int availableCount;
+  final int unavailableCount;
+  final bool probing;
+  final int probeDone;
+  final int probeTotal;
   final bool refreshing;
   final Future<void> Function() onRefresh;
+
+  String get _subtitle {
+    if (channelCount <= 0) return '拉取频道列表后即可观看';
+    if (probing) {
+      return '$channelCount 个频道 · 检测中 $probeDone/$probeTotal · 可用 $availableCount';
+    }
+    if (unavailableCount > 0 || availableCount > 0) {
+      return '$channelCount 个频道 · 可用 $availableCount · 不可用 $unavailableCount · 收藏 $favoriteCount';
+    }
+    return '$channelCount 个频道 · 收藏 $favoriteCount';
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -288,12 +320,29 @@ class _Header extends StatelessWidget {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  channelCount > 0
-                      ? '$channelCount 个频道 · 收藏 $favoriteCount'
-                      : '拉取频道列表后即可观看',
+                  _subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                     color: Colors.white54,
                     fontSize: 12.5,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                // 始终占位，避免检测开始/结束时整页跳动。
+                SizedBox(
+                  height: 3,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(999),
+                    child: LinearProgressIndicator(
+                      value: probing && probeTotal > 0
+                          ? probeDone / probeTotal
+                          : 0,
+                      minHeight: 3,
+                      backgroundColor:
+                          probing ? Colors.white10 : Colors.transparent,
+                      color: probing ? accent : Colors.transparent,
+                    ),
                   ),
                 ),
               ],
@@ -387,6 +436,7 @@ class _ChannelTile extends StatelessWidget {
   const _ChannelTile({
     required this.channel,
     required this.favorite,
+    required this.unavailable,
     required this.accent,
     required this.onTap,
     required this.onToggleFavorite,
@@ -394,92 +444,133 @@ class _ChannelTile extends StatelessWidget {
 
   final LiveChannel channel;
   final bool favorite;
+  final bool unavailable;
   final Color accent;
   final VoidCallback onTap;
   final VoidCallback onToggleFavorite;
 
   @override
   Widget build(BuildContext context) {
+    final titleColor = unavailable ? Colors.white54 : Colors.white;
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: Material(
-        color: const Color(0xFF16171C),
+        color: unavailable ? const Color(0xFF13141A) : const Color(0xFF16171C),
         borderRadius: BorderRadius.circular(16),
         child: InkWell(
           onTap: onTap,
           borderRadius: BorderRadius.circular(16),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
-            child: Row(
-              children: [
-                _Logo(channel: channel, accent: accent),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        channel.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 15.5,
-                          fontWeight: FontWeight.w700,
+          child: Opacity(
+            opacity: unavailable ? 0.78 : 1,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
+              child: Row(
+                children: [
+                  _Logo(channel: channel, accent: accent),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                channel.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 15.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: titleColor,
+                                ),
+                              ),
+                            ),
+                            if (unavailable) ...[
+                              const SizedBox(width: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 7,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFFF5A6A)
+                                      .withValues(alpha: 0.14),
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: Border.all(
+                                    color: const Color(0xFFFF5A6A)
+                                        .withValues(alpha: 0.35),
+                                  ),
+                                ),
+                                child: const Text(
+                                  '不可用',
+                                  style: TextStyle(
+                                    color: Color(0xFFFF8A95),
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
                         ),
-                      ),
-                      const SizedBox(height: 4),
-                      Row(
-                        children: [
-                          Flexible(
-                            child: Text(
-                              channel.group,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: Colors.white54,
-                                fontSize: 12.5,
+                        const SizedBox(height: 4),
+                        Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                channel.group,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: Colors.white54,
+                                  fontSize: 12.5,
+                                ),
                               ),
                             ),
-                          ),
-                          const SizedBox(width: 8),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: accent.withValues(alpha: 0.14),
-                              borderRadius: BorderRadius.circular(999),
-                            ),
-                            child: Text(
-                              '${channel.lineCount} 线',
-                              style: TextStyle(
-                                color: accent,
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
+                            const SizedBox(width: 8),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: accent.withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                '${channel.lineCount} 线',
+                                style: TextStyle(
+                                  color: accent,
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w700,
+                                ),
                               ),
                             ),
-                          ),
-                        ],
-                      ),
-                    ],
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                IconButton(
-                  tooltip: favorite ? '取消收藏' : '收藏',
-                  onPressed: onToggleFavorite,
-                  icon: Icon(
-                    favorite ? Icons.star_rounded : Icons.star_outline_rounded,
-                    color: favorite ? const Color(0xFFFFC857) : Colors.white38,
+                  IconButton(
+                    tooltip: favorite ? '取消收藏' : '收藏',
+                    onPressed: onToggleFavorite,
+                    icon: Icon(
+                      favorite
+                          ? Icons.star_rounded
+                          : Icons.star_outline_rounded,
+                      color:
+                          favorite ? const Color(0xFFFFC857) : Colors.white38,
+                    ),
                   ),
-                ),
-                const Icon(
-                  Icons.play_circle_fill_rounded,
-                  color: Colors.white24,
-                  size: 26,
-                ),
-                const SizedBox(width: 6),
-              ],
+                  Icon(
+                    Icons.play_circle_fill_rounded,
+                    color: unavailable ? Colors.white12 : Colors.white24,
+                    size: 26,
+                  ),
+                  const SizedBox(width: 6),
+                ],
+              ),
             ),
           ),
         ),

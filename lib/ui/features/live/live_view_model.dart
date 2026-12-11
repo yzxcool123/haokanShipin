@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 
 import '../../../data/repositories/live_repository.dart';
+import '../../../data/services/live_reachability_probe.dart';
 import '../../../domain/models/live_channel.dart';
 
 class LiveViewModel extends ChangeNotifier {
@@ -24,6 +25,12 @@ class LiveViewModel extends ChangeNotifier {
       _repository.channels.isEmpty ? _repository.error : null;
   String? get softError =>
       _repository.channels.isNotEmpty ? _repository.error : null;
+
+  bool get probing => _repository.probing;
+  int get probeDone => _repository.probeDone;
+  int get probeTotal => _repository.probeTotal;
+  int get availableCount => _repository.availableCount;
+  int get unavailableCount => _repository.unavailableCount;
 
   String get selectedGroup => _selectedGroup;
   String get keyword => _keyword;
@@ -55,6 +62,12 @@ class LiveViewModel extends ChangeNotifier {
   int get favoriteCount => _repository.favorites.length;
 
   int get channelCount => _repository.channels.length;
+
+  LiveProbeResult probeOf(LiveChannel channel) =>
+      _repository.probeOf(channel.id);
+
+  bool isUnavailable(LiveChannel channel) =>
+      _repository.isUnavailable(channel.id);
 
   Future<void> load() => _repository.ensureLoaded();
 

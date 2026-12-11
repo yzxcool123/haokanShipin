@@ -44,12 +44,24 @@ class _LivePlayerViewState extends State<LivePlayerView>
   bool _switching = false;
   String? _error;
   bool _channelSheetOpen = false;
+  bool _fullscreen = false;
+  bool _leaving = false;
+  bool _systemUiRestored = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    SystemChrome.setPreferredOrientations(const [
+      DeviceOrientation.portraitUp,
+      DeviceOrientation.landscapeLeft,
+      DeviceOrientation.landscapeRight,
+    ]);
+    // 仅隐藏状态栏，保留底部手势条 inset，避免返回直播 Tab 时 NavigationBar 高度跳动。
+    SystemChrome.setEnabledSystemUIMode(
+      SystemUiMode.manual,
+      overlays: const [SystemUiOverlay.bottom],
+    );
     WakelockPlus.enable();
     widget.repository.addListener(_onRepoChanged);
     _playlist = widget.repository.channels;
@@ -65,7 +77,11 @@ class _LivePlayerViewState extends State<LivePlayerView>
       _loading = false;
     } else {
       _channel = found;
-      _lineIndex = widget.args.initialLine.clamp(
+      final preferred = widget.repository.bestLineIndex(
+        found.id,
+        fallback: widget.args.initialLine,
+      );
+      _lineIndex = preferred.clamp(
         0,
         (found.urls.length - 1).clamp(0, 9999),
       );
@@ -82,8 +98,64 @@ class _LivePlayerViewState extends State<LivePlayerView>
     _failTimer?.cancel();
     _disposeController();
     WakelockPlus.disable();
-    SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    unawaited(_restoreSystemUi());
     super.dispose();
+  }
+
+  Future<void> _restoreSystemUi() async {
+    if (_systemUiRestored) return;
+    _systemUiRestored = true;
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    await SystemChrome.setPreferredOrientations(const [
+      DeviceOrientation.portraitUp,
+    ]);
+  }
+
+  Future<void> _applyPlayerSystemUi({required bool fullscreen}) async {
+    // 始终保留 bottom overlay，保证 MediaQuery.padding.bottom 不被清零。
+    await SystemChrome.setEnabledSystemUIMode(
+      SystemUiMode.manual,
+      overlays: const [SystemUiOverlay.bottom],
+    );
+    if (fullscreen) {
+      await SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+    } else {
+      await SystemChrome.setPreferredOrientations(const [
+        DeviceOrientation.portraitUp,
+        DeviceOrientation.landscapeLeft,
+        DeviceOrientation.landscapeRight,
+      ]);
+    }
+  }
+
+  Future<void> _toggleFullscreen() async {
+    final next = !_fullscreen;
+    await _applyPlayerSystemUi(fullscreen: next);
+    if (!mounted) return;
+    setState(() => _fullscreen = next);
+    _showPanel();
+  }
+
+  Future<void> _leavePlayer() async {
+    if (_leaving) return;
+    _leaving = true;
+    // 先恢复系统栏 inset，再 pop，避免直播 Tab 的底部导航先按「无手势条高度」布局再跳变。
+    await _restoreSystemUi();
+    if (!mounted) return;
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    Navigator.of(context).pop();
+  }
+
+  Future<void> _onBack() async {
+    if (_fullscreen) {
+      await _toggleFullscreen();
+      return;
+    }
+    await _leavePlayer();
   }
 
   @override
@@ -340,78 +412,77 @@ class _LivePlayerViewState extends State<LivePlayerView>
     final landscape =
         MediaQuery.orientationOf(context) == Orientation.landscape;
 
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: _togglePanel,
-            onHorizontalDragEnd: (details) {
-              final v = details.primaryVelocity ?? 0;
-              if (v.abs() < 280) return;
-              if (v < 0) {
-                unawaited(_playRelative(1));
-              } else {
-                unawaited(_playRelative(-1));
-              }
-            },
-            child: Center(child: _buildVideo()),
-          ),
-          if (_loading || _switching)
-            const Center(
-              child: CircularProgressIndicator(color: Colors.white70),
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, result) {
+        if (didPop) return;
+        unawaited(_onBack());
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: Stack(
+          fit: StackFit.expand,
+          children: [
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: _togglePanel,
+              child: Center(child: _buildVideo()),
             ),
-          if (_error != null && !_loading)
-            Center(
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      _error!,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: Colors.white70),
-                    ),
-                    const SizedBox(height: 16),
-                    Wrap(
-                      spacing: 10,
-                      runSpacing: 10,
-                      alignment: WrapAlignment.center,
-                      children: [
-                        FilledButton(
-                          onPressed: () => _playCurrent(autoFailover: false),
-                          child: const Text('重试当前线路'),
-                        ),
-                        if (_channel.urls.length > 1)
-                          OutlinedButton(
-                            onPressed: () {
-                              final next =
-                                  (_lineIndex + 1) % _channel.urls.length;
-                              unawaited(_changeLine(next));
-                            },
-                            child: const Text('换一条线路'),
+            if (_loading || _switching)
+              const Center(
+                child: CircularProgressIndicator(color: Colors.white70),
+              ),
+            if (_error != null && !_loading)
+              Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        _error!,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: Colors.white70),
+                      ),
+                      const SizedBox(height: 16),
+                      Wrap(
+                        spacing: 10,
+                        runSpacing: 10,
+                        alignment: WrapAlignment.center,
+                        children: [
+                          FilledButton(
+                            onPressed: () =>
+                                _playCurrent(autoFailover: false),
+                            child: const Text('重试当前线路'),
                           ),
-                      ],
-                    ),
-                  ],
+                          if (_channel.urls.length > 1)
+                            OutlinedButton(
+                              onPressed: () {
+                                final next =
+                                    (_lineIndex + 1) % _channel.urls.length;
+                                unawaited(_changeLine(next));
+                              },
+                              child: const Text('换一条线路'),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            IgnorePointer(
+              ignoring: !_panelVisible,
+              child: AnimatedOpacity(
+                opacity: _panelVisible ? 1 : 0,
+                duration: const Duration(milliseconds: 180),
+                child: _buildOverlay(
+                  favorite: favorite,
+                  landscape: landscape,
                 ),
               ),
             ),
-          IgnorePointer(
-            ignoring: !_panelVisible,
-            child: AnimatedOpacity(
-              opacity: _panelVisible ? 1 : 0,
-              duration: const Duration(milliseconds: 180),
-              child: _buildOverlay(
-                favorite: favorite,
-                landscape: landscape,
-              ),
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -458,7 +529,7 @@ class _LivePlayerViewState extends State<LivePlayerView>
           child: Row(
             children: [
               IconButton(
-                onPressed: () => Navigator.of(context).maybePop(),
+                onPressed: () => unawaited(_onBack()),
                 icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
               ),
               Expanded(
@@ -523,6 +594,16 @@ class _LivePlayerViewState extends State<LivePlayerView>
                 icon: Icon(
                   favorite ? Icons.star_rounded : Icons.star_outline_rounded,
                   color: favorite ? const Color(0xFFFFC857) : Colors.white,
+                ),
+              ),
+              IconButton(
+                tooltip: _fullscreen ? '退出全屏' : '全屏',
+                onPressed: () => unawaited(_toggleFullscreen()),
+                icon: Icon(
+                  _fullscreen
+                      ? Icons.fullscreen_exit_rounded
+                      : Icons.fullscreen_rounded,
+                  color: Colors.white,
                 ),
               ),
             ],
@@ -594,14 +675,6 @@ class _LivePlayerViewState extends State<LivePlayerView>
                   ),
                 ],
               ),
-              if (!landscape) ...[
-                const SizedBox(height: 10),
-                const Text(
-                  '左右滑动可快速切台',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.white38, fontSize: 11),
-                ),
-              ],
             ],
           ),
         ),
