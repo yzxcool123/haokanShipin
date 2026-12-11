@@ -18,6 +18,3 @@
 	<string>export</string>
 </dict>
 </plist>
-echo 'wrote ExportOptions-adhoc.plist'
-# start android build
-fvm flutter build apk --release --target-platform android-arm64
